@@ -1,0 +1,16 @@
+{
+  "client_id": "https://cjialin277-hub.github.io/Hourglass-Studio/elevenlabs-client.json",
+  "client_name": "Video喀秋莎",
+  "client_uri": "https://github.com/cjialin277-hub/Hourglass-Studio",
+  "redirect_uris": [
+    "http://127.0.0.1:49328/oauth/callback"
+  ],
+  "grant_types": [
+    "authorization_code",
+    "refresh_token"
+  ],
+  "response_types": [
+    "code"
+  ],
+  "token_endpoint_auth_method": "none"
+}
