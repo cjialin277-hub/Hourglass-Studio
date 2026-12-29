@@ -24,6 +24,31 @@ def tone(samples,value):
 
 
 class Sequence(unittest.TestCase):
+    def test_preserve_mixed_shot_reference_and_model(self):
+        plan=dict(tts='local',voice='local',voiceRate=200,canvasBoardId='board_A')
+        shot=dict(voiceSettings=dict(tts='eleven',voice='sample',rate=215,voiceModel='eleven_v4'),
+                  avatarModel='heygen-avatar6-turbo',avatarAsset='assets/cast.webp')
+        recipe=dict(_creativeToken='fixture',avatarModel='other',_apiKey='not-for-audio')
+        voice=edit._voice_recipe(plan,recipe,shot)
+        self.assertEqual(voice,dict(shot['voiceSettings'],_creativeToken='fixture'))
+        with tempfile.TemporaryDirectory() as h:
+            root=Path(h).resolve()
+            image=root/'Canvas/board_A/assets/cast.webp'
+            image.parent.mkdir(parents=True)
+            image.write_bytes(b'fixture')
+            edit._avatar_source(root,plan,shot,recipe)
+            self.assertEqual((recipe['presenter'],recipe['avatarModel']),(str(image),'heygen-avatar6-turbo'))
+            tampered='assets/presenter-'+'0'*64+'.jpg'
+            (root/'Canvas/board_A'/tampered).write_bytes(b'changed')
+            with self.assertRaisesRegex(ValueError,'与原片不符'):
+                edit._avatar_source(root,plan,dict(shot,avatarAsset=tampered),recipe)
+            for name in ['../cast.webp','assets/../../cast.webp','assets/film.mp4','assets/missing.png']:
+                with self.assertRaises(ValueError):
+                    edit._avatar_source(root,plan,dict(shot,avatarAsset=name),recipe)
+            with self.assertRaises(ValueError):
+                edit._avatar_source(root,dict(plan,canvasBoardId='..'),shot,recipe)
+
+
     @classmethod
     def setUpClass(cls):
         fixture=tempfile.TemporaryDirectory()

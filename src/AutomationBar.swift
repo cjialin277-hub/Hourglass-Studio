@@ -60,7 +60,14 @@ struct ShotTextEditor:View {
     let editable:Bool
     var body:some View {
         HStack(spacing:10) {
-            Text("第 \(m.index+1) 镜").foregroundStyle(muted).font(.callout)
+            VStack(alignment:.leading,spacing:3){
+                Text("第 \(m.index+1) 镜").foregroundStyle(muted).font(.callout)
+                if m.shots.indices.contains(m.index),let name=m.shots[m.index]["renderedStyleName"] as? String {
+                    let revision=m.shots[m.index]["renderedRevision"] as? Int
+                    Text(name+(revision.map{" · v"+String($0)} ?? "")).font(.caption).foregroundStyle(accent)
+                        .lineLimit(1).frame(maxWidth:120,alignment:.leading).help("本镜原始画风 · "+name)
+                }
+            }
             if editable && m.canEditLine {
                 TextField("本镜台词",text:$m.lineChange,axis:.vertical)
                     .lineLimit(1...3).textFieldStyle(.roundedBorder)
@@ -72,7 +79,21 @@ struct ShotTextEditor:View {
             }
             if editable {
                 TextField("画面调整说明 · 可选",text:$m.visualChange).frame(maxWidth:195)
+                if !m.shotLayouts.isEmpty {
+                    Picker("版式",selection:$m.layoutChange){
+                        Text("沿用版式").tag("")
+                        ForEach(m.shotLayouts,id:\.self){key in
+                            Text(ChannelModel.layoutNames[key] ?? key).tag(key)
+                        }
+                    }.labelsHidden().frame(width:108).help("默认沿用原片版式。修改后点「重做此镜」生效。")
+                }
                 Button("重做此镜"){m.redo(m.index)}
+            }else if let film=m.film,film.state=="approved",m.shots.indices.contains(m.index){
+                let shot=m.shots[m.index]
+                let source:JSON=["id":film.id,"index":m.index,"channelId":film.channelId]
+                ExemplarButton(fields:source,preferred:shot["renderedStyleId"] as? String ?? film.styleId)
+                    .disabled(shot["substituted"] as? Bool==true)
+                    .help(shot["substituted"] as? Bool==true ? "替补镜不能设为标杆。":"在共享创作包的修订草案中收藏本镜。")
             }
         }.disabled(m.busy)
     }

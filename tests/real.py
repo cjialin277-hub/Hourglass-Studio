@@ -73,14 +73,15 @@ for k,row in enumerate(items):
     if k==0:
         print([(x['mode'],x['attempts'],x['errors']) for x in d['shots']])
         assert d['shots'][1]['mode']=='code' and d['shots'][1]['attempts']==1
-        assert d['shots'][2]['mode']=='quick22' and d['shots'][2]['attempts']==3
+        assert d['shots'][2]['mode']=='quick22' and d['shots'][2]['attempts']==1
+        assert d['shots'][2]['errors']==['DeliveryError'] and d['shots'][2]['substituted']
     report=d['physical']
     assert report['audioSeconds']>0 and report['moving']>0
     receipts.append(dict(name=f.name,title=row['title'],shots=len(d['shots']),fallback=row['fallback'],seconds=d['seconds'],**report,
                          clip_renders=[(s['mode'],s['renderSeconds'],s['attempts']) for s in d['shots']],sha256=hashlib.sha256(f.read_bytes()).hexdigest()))
     shutil.copyfile(f,evidence/('film-%02d.mp4'%(k+1)))
     (tools/('path-%d'%k)).write_text(str(f))
-assert calls.read_text().splitlines()==['submit-1','demo-1','submit-2','demo-2','submit-3','demo-3'],calls.read_text()
+assert calls.read_text().splitlines()==['submit-1','demo-1'],calls.read_text()
 result=dict(stage=stage,elapsed=elapsed,meanSeconds=statistics.mean(x['seconds'] for x in receipts),films=receipts,cloud=calls.read_text().splitlines())
 (evidence/'real.json').write_text(json.dumps(result,ensure_ascii=False,indent=2))
 print('PASS real output',len(items),round(elapsed,2),flush=True)

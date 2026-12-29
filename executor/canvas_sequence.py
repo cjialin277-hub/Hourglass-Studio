@@ -15,7 +15,6 @@ import copy_rules
 import media
 import pipeline
 import providers
-import style_clone
 
 FRAME_BYTES = 2 * media.TICK
 BUSY = '频道正在自动生产，请结束后重试合片。原素材与已生成的配音均保留。'
@@ -49,7 +48,7 @@ def _shot(board, item, index):
     path=_asset(board,item.get('assetPath'),'.mp4')
     seconds,embedded=_probe(path)
     try:
-        length=float(item.get('duration') or seconds)
+        length=float(seconds if item.get('kind') in ('local_stage','avatar') else item.get('duration') or seconds)
         if not math.isfinite(length) or length<=0:
             raise ValueError
     except (ValueError,TypeError) as exc:
@@ -58,11 +57,28 @@ def _shot(board, item, index):
     title=conductor.text(item.get('name')) or '镜头 %d'%(index+1)
     if len(line)>4096:
         raise ValueError('单镜口播超过 4096 字，请拆分')
-    track='video' if item.get('kind')=='vidmuse_video' else 'code' if item.get('code') else 'card'
+    track={'vidmuse_video':'video','avatar':'avatar'}.get(item.get('kind'),'code' if item.get('code') else 'card')
     shot=dict(title=title[:80],line=line,visual=conductor.text(item.get('prompt'))[:1600] or title,
               track=track,mode=track,clip='clip-%03d.mp4'%index,board=index%3,substituted=False,
               attempts=0,errors=[],frames=max(12,round(length*media.FPS)),
               nodeId=conductor.text(item.get('id'))[:128])
+    import canvas
+    shot.update(canvas.rendered_style(board,item))
+    if item.get('kind')=='local_stage':
+        if item.get('renderedLook'):
+            # Mirror exactly the board's effective inputs, including a wired script.
+            shot.update(canvas._stage_shot(item,shot['frames'],shot.get('customTheme')))
+        else:
+            shot['board']=item.get('board',shot['board'])
+            if item.get('code'):
+                shot['code']=item['code']
+    if track=='avatar':
+        shot['avatarModel']=providers.avatar_model({'avatarModel':item.get('renderedModel') or item.get('avatarModel')})
+        if item.get('avatarAsset'):
+            ref=item['avatarAsset']
+            if not re.fullmatch(r'assets/[A-Za-z0-9_-]{1,128}\.(?:jpg|png|webp)',ref):
+                raise ValueError('数字人参考图路径无效')
+            shot['avatarAsset']=ref
     return shot,path,embedded
 
 
@@ -92,8 +108,7 @@ def _voice(recipe,explicit):
     local=recipe.get('localVoice') if paid else recipe.get('voice')
     if not paid or not explicit:
         return dict(tts='local',voice=local or 'Tingting',rate=recipe.get('rate',210))
-    return dict(tts='eleven',voice=recipe.get('voice'),voiceModel=recipe.get('voiceModel') or
-                'eleven_multilingual_v2',rate=recipe.get('rate',210))
+    return dict(tts='eleven',voice=recipe.get('voice'),voiceModel=providers.voice_model(recipe),rate=recipe.get('rate',210))
 
 
 def _narrate(root,board,tmp,lines,voice,recipe):
@@ -116,9 +131,8 @@ def _narrate(root,board,tmp,lines,voice,recipe):
             pass  # Non-blocking check only. Do not hold it across synthesis.
     except pipeline.Busy as exc:
         raise pipeline.Busy(BUSY) from exc
-    if not recipe.get('_elevenKey'):
-        raise ValueError('请在设置中配置 ElevenLabs 配音密钥')
-    providers.speak(lines,dict(voice,_elevenKey=recipe['_elevenKey']),path)
+    credentials={k:recipe[k] for k in ('_elevenKey','_creativeToken','_elevenOAuth') if recipe.get(k)}
+    providers.speak(lines,dict(voice,**credentials),path)
     pcm=_pcm(path)
     if audioop.rms(pcm,2)<20:
         raise ValueError('返回的配音缺少有效声音')
@@ -141,9 +155,12 @@ def _connected_voice(tracks,recipe,default):
     # Mixed voices or an embedded MP4 have no unique speech provider.
     choices=[]
     for source in tracks:
+        source=source.get('audioMeta') or source
         if not source.get('tts'):
             return default
         settings=dict(recipe,tts=source['tts'],rate=source.get('rate',210))
+        if source.get('voiceModel'):
+            settings['voiceModel']=source['voiceModel']
         if source.get('voice'):
             settings['voice']=source['voice']
         elif source['tts']=='local' and recipe.get('tts') in ('eleven','elevenlabs'):
@@ -167,7 +184,10 @@ def _automatic(tmp,board,inputs,videos,voice):
             if not shot['line']:
                 raise ValueError('第 %d 镜没有声音，请连接配音节点或补充台词'%(i+1))
             providers.speak([shot['line']],voice,take)
+            shot['voiceSettings']=voice
             pcm=_pcm(take)
+        elif video.get('audioPath') and video.get('audioMeta'):
+            shot['voiceSettings']=video['audioMeta']
         parts.append(pcm)
     return parts
 
@@ -222,6 +242,10 @@ def _timeline(tmp,shots,parts):
     start=0
     for i,shot in enumerate(shots):
         shot['start']=start
+        if shot.get('cues') and all(c['word'] in shot['line'] and c['frame']<shot['frames'] for c in shot['cues']):
+            shot['cues']=[dict(c,frame=start+c['frame'],progress=c['frame']/shot['frames']) for c in shot['cues']]
+        else:
+            media.cue_shot(shot)
         start+=shot['frames']
         _wav(tmp/('voice-%03d.wav'%i),master[shot['start']*FRAME_BYTES:start*FRAME_BYTES])
     return dict(fps=media.FPS,rate=media.RATE,frames=start,samples=start*media.TICK,shots=shots)
@@ -277,19 +301,27 @@ def compose(root,folder,node,videos,audio,recipe):
     aspect=node.get('aspect') or recipe.get('aspect') or '16:9'
     media.dimensions(aspect)
     title=conductor.text(node.get('name'))[:200] or '画布成片'
-    world=recipe.get('world') or 'apple_white_lab'
-    theme=style_clone.clean_theme(recipe['customTheme']) if recipe.get('customTheme') else None
-    if theme:
-        world=theme['baseWorld']
-    elif str(recipe.get('styleId','')).startswith('style_'):
-        raise ValueError('找不到原画风，请重新选择')
+    inputs=[_shot(board,item,i) for i,item in enumerate(videos)]
+    shots=[s for s,_,_ in inputs]
+    # Build 142 and earlier nodes carry no snapshot. Only those legacy rows
+    # consult the assembly recipe. Never relabel a new node after a channel switch.
+    if any('styleId' not in s for s in shots):
+        legacy=conductor.freeze(root,recipe)
+        for shot in shots:
+            if 'styleId' not in shot:
+                shot['world']=legacy.get('world') or 'apple_white_lab'
+                shot['styleId']=legacy.get('styleId') or 'builtin:'+shot['world']
+                if legacy.get('customTheme'):
+                    shot['customTheme']=legacy['customTheme']
+    same=all((s['world'],s['styleId'],s.get('customTheme'))==
+             (shots[0]['world'],shots[0]['styleId'],shots[0].get('customTheme')) for s in shots)
+    world=shots[0]['world']
+    theme=shots[0].get('customTheme') if same else None
     origin=dict(channelId=recipe.get('channelId') or 'ch_default',copyId=recipe.get('copyId') or 'tech',
-                styleId=theme['id'] if theme else 'builtin:'+world,sourceId='',canvasBoardId=board.name,
+                styleId=shots[0]['styleId'] if same else 'builtin:mixed',sourceId='',canvasBoardId=board.name,
                 canvasNodeId=conductor.text(node.get('id'))[:128])
     template=copy_rules.template(recipe)
     voice=_voice(recipe,mode=='voice')
-    inputs=[_shot(board,item,i) for i,item in enumerate(videos)]
-    shots=[s for s,_,_ in inputs]
     films=pipeline._safe(root/'Films')
     films.mkdir(mode=0o700,exist_ok=True)
     ident=uuid.uuid4().hex
@@ -307,6 +339,26 @@ def compose(root,folder,node,videos,audio,recipe):
             parts=_automatic(tmp,board,inputs,videos,voice)
             if all(v.get('audioPath') for v in videos):
                 voice=_connected_voice(videos,recipe,voice)
+        if mode=='voice':
+            # The fresh master already contains breaths. Do not pad every phrase to the old take.
+            for shot,part in zip(shots,parts):
+                shot['frames']=max(12,math.ceil(len(part)/FRAME_BYTES))
+                shot['voiceSettings']=voice
+        elif len(tracks)==len(shots):
+            for shot,track in zip(shots,tracks):
+                if track.get('audioMeta'):
+                    shot['voiceSettings']=track['audioMeta']
+        for shot in shots:
+            if 'voiceSettings' in shot:
+                from canvas import _audio_meta
+                checked=_audio_meta(shot['voiceSettings'])
+                if any(secret in json.dumps(checked) for secret in providers._sensitive(recipe)):
+                    raise ValueError('配音配置包含敏感字段')
+                shot['voiceSettings']=checked
+        if mode=='voice' or tracks:
+            # The connected take replaces this node's original narration.
+            for shot in shots:
+                shot.pop('cues',None)
         _labels(shots,tracks)
         plan=_timeline(tmp,shots,parts)
         for p in tmp.glob('take*.wav'):

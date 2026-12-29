@@ -75,7 +75,9 @@ def check_revoice(before,after,line):
         assert new['start']==cursor
         cursor+=new['frames']
         if i!=1:
-            assert dict(new,start=prior['start'])==prior
+            delta=new['start']-prior['start']
+            expected=[dict(cue,frame=cue['frame']+delta) for cue in prior['cues']]
+            assert new==dict(prior,start=new['start'],cues=expected)
             for name in (new['clip'],'voice-%03d.wav'%i):
                 assert current[name]==previous[name],name
     original=pcm(Path(before['folder'])/'master.wav')
@@ -125,7 +127,11 @@ def main():
         tts='local',voice='Tingting',rate=228)
     paid=edit._voice_recipe(dict(plan,tts='eleven',voice='fixture',voiceModel='stored'),
                             dict(_apiKey='unused',_elevenKey='stub',_creativeToken='unused'))
-    assert paid==dict(tts='eleven',voice='fixture',voiceModel='stored',rate=228,_elevenKey='stub')
+    assert paid==dict(tts='eleven',voice='fixture',voiceModel='stored',rate=228,_elevenKey='stub',_creativeToken='unused')
+    auth=dict(access='test',refresh='stub',expiry=5)
+    oauth=edit._voice_recipe(dict(plan,tts='eleven',voice='fixture',voiceModel='eleven_v4'),
+                             dict(_apiKey='unused',_elevenOAuth=auth))
+    assert oauth['voiceModel']=='eleven_v4' and oauth['_elevenOAuth'] is auth and '_apiKey' not in oauth
     for change,reason in [(dict(line=' '),'可读台词'),(dict(line='绝对有效。'),'禁用词'),
                           (dict(line='Test AbC'),'禁用词'),(dict(line='移除开场',index=0),'开场句'),
                           (dict(line='移除收尾',index=2),'收尾句')]:

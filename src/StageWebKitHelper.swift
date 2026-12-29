@@ -1,6 +1,7 @@
 #if ORYN_STAGE_WEBKIT
 import JavaScriptCore
 import AppKit
+import ImageIO
 import WebKit
 import Foundation
 private typealias Object = [String: Any]
@@ -34,8 +35,17 @@ private func program(_ input:Object) throws -> String {
         return text
     }
     let stage=try read("orynStageKit22.mjs").replacingOccurrences(of:"export function ",with:"function ")
+    let backdrop="""
+    if(payload.backdropImage!==undefined) {
+        const image=new Image()
+        image.src="data:image/jpeg;base64," + payload.backdropImage
+        await image.decode()
+        delete payload.backdropImage
+        payload.image30=image
+    }
+    """
     guard let src=input["source"] as? String,!src.isEmpty else {
-        return stage+"\ninstall22(payload,quick22)"
+        return backdrop+"\n"+stage+"\ninstall22(payload,quick22)"
     }
     guard src.utf8.count <= 256*1024,let js=JSContext()
         else {throw Rejected("场景过长或缺少台词")}
@@ -45,7 +55,9 @@ private func program(_ input:Object) throws -> String {
         guard let a=policy.range(of:"// BEGIN "+key+"\n"),let b=policy.range(of:"// END "+key),a.upperBound<b.lowerBound else{throw Rejected("校验协议不完整")}
         return String(policy[a.upperBound..<b.lowerBound])
     }
-    let program=try "const exports={};(function(exports){\n"+parser+"\n})(exports);\nconst parse=exports.parse;\n"+part("PORTABLE")+"\nprepareScene22"
+    guard let pathStart=stage.range(of:"// BEGIN PATH30"),let pathEnd=stage.range(of:"// END PATH30") else {throw Rejected("缺少矢量路径校验")}
+    let pathParser=String(stage[pathStart.upperBound..<pathEnd.lowerBound])
+    let program=try pathParser+"\nconst exports={};(function(exports){\n"+parser+"\n})(exports);\nconst parse=exports.parse;\n"+part("PORTABLE")+"\nprepareScene22"
     guard let validate=js.evaluateScript(program),js.exception==nil,
           let result=validate.call(withArguments:[src]),js.exception==nil,result.isString,let body=result.toString() else{
         throw Rejected(String((js.exception?.toString() ?? "单镜语法检查未通过").prefix(180)))
@@ -66,7 +78,7 @@ private func program(_ input:Object) throws -> String {
     })(undefined)
     install22(payload,scene22)
     """
-    return stage+"\n"+launch
+    return backdrop+"\n"+stage+"\n"+launch
 }
 @MainActor private final class Stage: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
     private var page: WKWebView?
@@ -81,7 +93,7 @@ private func program(_ input:Object) throws -> String {
     var persistent: Bool { page?.configuration.websiteDataStore.isPersistent ?? true }
     private var failed = false
     private static let html = """
-    <!doctype html><meta http-equiv="Content-Security-Policy" content="default-src 'none'; base-uri 'none'; form-action 'none'">
+    <!doctype html><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; base-uri 'none'; form-action 'none'">
     """
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy)->Void) {
         if initial, action.targetFrame?.isMainFrame == true, action.request.url?.absoluteString == "about:blank" {
@@ -181,6 +193,18 @@ private func program(_ input:Object) throws -> String {
                   let width=input["width"] as? Int, let height=input["height"] as? Int,
                   (width == 1920 && height == 1080) || (width == 1080 && height == 1920)
             else { throw Rejected("无效的画幅或帧数") }
+            // Never open scene-supplied paths. Inspect size before any bitmap decode.
+            if let raw=input["backdropImage"] {
+                guard input["layoutMode"] as? String == "media_overlay",
+                      let encoded=raw as? String, encoded.utf8.count <= 11_184_812,
+                      let data=Data(base64Encoded:encoded), data.count <= 8*1024*1024,
+                      let src=CGImageSourceCreateWithData(data as CFData,nil),
+                      CGImageSourceGetType(src) as String? == "public.jpeg",
+                      let meta=CGImageSourceCopyPropertiesAtIndex(src,0,nil) as? [CFString:Any],
+                      let w=meta[kCGImagePropertyPixelWidth] as? Int, (1...8192).contains(w),
+                      let h=meta[kCGImagePropertyPixelHeight] as? Int, (1...8192).contains(h),
+                      w*h<=25_000_000 else { throw Rejected("无效的 JPEG 底图") }
+            }
             let code=try program(input)
             let timer=DispatchSource.makeTimerSource(queue:.main)
             timer.schedule(deadline:.now(),repeating:.milliseconds(250))

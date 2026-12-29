@@ -5,7 +5,7 @@ app=$1
 h=$2
 testfile=$3
 [[ "$app" == /* && "$app" != /Applications/* && "$h" == /* && ! -e "$h" && "$h" != *"Hourglass Studio"* ]] || exit 64
-test "$(plutil -extract CFBundleIdentifier raw -o - "$app/Contents/Info.plist")" = studio.oryn.channel.preview.b140
+test "$(plutil -extract CFBundleIdentifier raw -o - "$app/Contents/Info.plist")" = studio.oryn.channel.preview.b145
 mkdir -p "$h/home" "$h/root" "$h/images"
 cp -cR "$app" "$h/Oryn.app"
 sed '/^@main/,$d' src/Entry.swift >"$h/Entry.swift"

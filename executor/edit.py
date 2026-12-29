@@ -1,6 +1,8 @@
 """Immutable single-shot revisions. The film index is the only commit point."""
 import audioop
 import contextlib
+from copy import deepcopy
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -12,7 +14,10 @@ import wave
 
 import conductor
 import copy_rules
+import creation
+import director_plan
 import media
+import numeric_edit
 import pipeline
 import providers
 
@@ -134,17 +139,22 @@ def _change_line(plan, index, value):
     return True
 
 
-def _voice_recipe(plan, recipe):
+def _voice_recipe(plan, recipe, shot=None):
+    per_shot=(shot or {}).get('voiceSettings')
+    if isinstance(per_shot,dict):
+        plan=dict(per_shot,voiceRate=per_shot.get('rate'))
+
     # The current channel may have switched providers or even changed owner.
     # Never infer a paid provider from a voice name or forward a writing key.
     tts = plan.get('tts')
-    if tts not in ('local', 'eleven', 'elevenlabs') or not plan.get('voice') or 'voiceRate' not in plan:
+    if tts not in ('local', 'eleven', 'elevenlabs') or not plan.get('voice') or not isinstance(plan.get('voiceRate'),int):
         raise ValueError('旧片未记录原配音设置，可换画面，暂不能改词')
     voice = dict(tts=tts, voice=plan['voice'], rate=plan['voiceRate'])
     if tts != 'local':
         voice['voiceModel'] = plan.get('voiceModel') or 'eleven_multilingual_v2'
-        if recipe.get('_elevenKey'):
-            voice['_elevenKey'] = recipe['_elevenKey']
+        for key in ('_elevenKey','_creativeToken','_elevenOAuth'):
+            if recipe.get(key):
+                voice[key] = recipe[key]
     return voice
 
 
@@ -176,7 +186,7 @@ def _revoice(folder, revision, plan, index, voice):
         if (plan.get('rate') != media.RATE or samples != plan.get('samples') or
                 round(samples / media.TICK) != plan['frames']):
             raise ValueError('原片配音与时间轴不匹配')
-        providers.speak([target['line']], voice, path)
+        alignment = providers.speak([target['line']], voice, path)
         with wave.open(str(path),'rb') as audio:
             n = _samples(audio)
             pcm = audio.readframes(n)
@@ -201,9 +211,135 @@ def _revoice(folder, revision, plan, index, voice):
                 dest.writeframesraw(b'\0' * (2 * max(0, aligned - samples)))
     cursor = 0
     for shot in shots:
+        # Downstream visuals and local progress are immutable. Only their
+        # absolute cue positions move with the new master timeline.
+        shift = cursor - shot['start']
         shot['start'] = cursor
+        if shot is target:
+            media.cue_shot(shot, alignment)
+        elif shift:
+            for cue in shot.get('cues', []):
+                cue['frame'] += shift
         cursor += shot['frames']
     plan.update(frames=cursor, samples=cursor * media.TICK)
+
+
+def _avatar_source(root, plan, target, recipe):
+    # An image from a wired canvas need not exist in the channel recipe.
+    # Resolve only that board's immutable image asset, before buying new speech.
+    if target.get('avatarModel'):
+        recipe['avatarModel']=target['avatarModel']
+    if 'presenterRef' in target:
+        name,sha=target['presenterRef'],target.get('portraitSHA')
+        if (not isinstance(name,str) or not re.fullmatch(r'[a-zA-Z0-9_-]{1,128}-[0-9a-f]{20}\.jpg',name)
+                or not isinstance(sha,str) or not re.fullmatch('[a-f0-9]{64}',sha) or not name.endswith('-'+sha[:20]+'.jpg')):
+            raise ValueError('主持人图片记录无效')
+        saved=pipeline._safe(root/'Presenters'/name)
+        if not saved.is_file() or not 0<saved.stat().st_size<=8_000_000:
+            raise ValueError('找不到原片的主持人照片')
+        portrait=saved.read_bytes()
+        if hashlib.sha256(portrait).hexdigest()!=sha:
+            raise ValueError('主持人照片与原片不符')
+        recipe.update(presenter=str(saved),_presenterJPEG=portrait)
+        return
+    if 'avatarAsset' not in target:
+        return
+    board=plan.get('canvasBoardId')
+    name=target['avatarAsset']
+    if (not isinstance(board,str) or not re.fullmatch('[A-Za-z0-9_-]{1,128}',board)
+            or not isinstance(name,str) or not re.fullmatch(r'assets/[A-Za-z0-9_-]{1,128}\.(jpg|png|webp)',name)):
+        raise ValueError('数字人参考图不在原画布内')
+    image=pipeline._safe(root/'Canvas'/board/name)
+    if not image.is_file():
+        raise ValueError('原画布的数字人参考图已丢失，请重新连接形象')
+    stored=re.fullmatch(r'assets/presenter-([a-f0-9]{64})\.jpg',name)
+    if stored and (image.stat().st_size>8_000_000 or hashlib.sha256(image.read_bytes()).hexdigest()!=stored[1]):
+        raise ValueError('画布中的主持人照片与原片不符')
+    recipe['presenter']=str(image)
+
+
+def _look(plan, shot, recipe):
+    """A node's render, not the channel at assembly or at edit time, owns the look."""
+    recipe.pop('customTheme',None)
+    recipe.pop('styleId',None)
+    recipe['world']=shot.get('world') or plan['world']
+    raw=shot.get('customTheme') if 'styleId' in shot else shot.get('customTheme',plan.get('customTheme'))
+    if not raw:
+        if str(shot.get('styleId','')).startswith('style_'):
+            raise ValueError('原镜头的画风快照丢失')
+        return {}
+    import style_clone
+    theme=style_clone.clean_theme(raw)
+    if theme.get('schemaVersion')==2:
+        digest=creation.digest(theme)
+        if raw.get('digest',digest)!=digest:
+            raise ValueError('原镜头的画风快照已变更')
+        theme['digest']=digest
+    recipe.update(customTheme=theme,world=theme['baseWorld'],styleId=theme['id'])
+    return theme
+
+
+def _revise_design(shot, before, q, recipe, index, track, revoice):
+    theme=recipe.get('customTheme') or {}
+    modern=theme.get('schemaVersion')==2
+    layout=q.get('layoutMode')
+    allowed=theme.get('layout',{}).get('allowed9x16' if recipe.get('aspect')=='9:16' else 'allowed16x9',creation.LAYOUTS)
+    if layout is not None:
+        if layout not in allowed or track not in ('card','code'):
+            raise ValueError('请选择原画风支持的本地版式')
+    visual=conductor.text(q['visual'])[:1600] if q.get('visual') is not None else before.get('visual')
+    changed=track!=before['track'] or visual!=before.get('visual')
+    relayout=layout is not None and layout!=before.get('layoutMode')
+    shot['track']=track
+    if q.get('visual') is not None:
+        shot['visual']=visual
+    if revoice:
+        # All looks, including built-ins and legacy cards, may contain prices.
+        numeric_edit.refresh(shot, before, visual != before.get('visual'))
+        shot.pop('metric', None)
+        shot.pop('labels', None)
+    # Keep the renderer, but never carry a stale quantity or label into a new sentence.
+    if revoice or changed or relayout:
+        shot['cueWords']=media.cue_words(shot)
+        if modern or shot.get('component') or relayout or (changed and track=='card'):
+            shot.update(metric='',labels=[])
+            role,component,preferred=director_plan._semantic(shot,index)
+            if visual and visual!=before.get('visual'):
+                concept=director_plan._semantic(dict(line=visual),index)
+                if concept[1] not in ('concept_focus','metric_impact'):
+                    component=concept[1]
+            if changed or revoice:
+                shot['role']=role
+            else:
+                shot.setdefault('role',role)
+            if (changed or not shot.get('component') or
+                    (shot['component']=='metric_impact' and not shot.get('metric'))):
+                shot['component']=component
+            if not shot.get('layoutMode'):
+                shot['layoutMode']=preferred if preferred in allowed else allowed[0]
+            if relayout:
+                shot['layoutMode']=layout
+            fallback=shot['layoutMode']
+            if fallback=='media_overlay':
+                prior=before.get('fallbackLayout')
+                if prior in allowed and prior!='media_overlay':
+                    fallback=prior
+                else:
+                    fallback=next((key for key in allowed if key!='media_overlay'),'full_stage')
+            shot.update(fallbackLayout=fallback,fallbackComponent=shot['component'])
+        if not revoice and not shot.get('cues'):
+            media.cue_shot(shot)
+    if changed:
+        shot.pop('localOnly',None)
+    if track!='code' or changed:
+        shot.pop('code',None)
+    if not changed and track=='code':
+        # Do not solicit a new animation for copy-only edits or re-layout.
+        recipe.pop('motionEngine',None)
+        recipe['engine']='local'
+    if not (changed or relayout):
+        recipe.pop('imageModel',None)
+    return changed or relayout
 
 
 def _redo(root, q):
@@ -219,22 +355,21 @@ def _redo(root, q):
     if type(index) is not int or not 0 <= index < len(shots):
         raise ValueError('请选择一个有效的镜头')
     target = shots[index]
+    before = deepcopy(target)
     track = q.get('track', target['track'])
     if track not in providers.TRACKS:
         raise ValueError('请选择有效的画面轨道')
     aspect = plan.get('aspect', '16:9')
     media.dimensions(aspect)
-    recipe = dict(q.get('recipe', {}), world=plan['world'], aspect=aspect)
-    # Retain the film's original look even if a channel changed or removed it.
-    recipe.pop('customTheme',None)
-    recipe.pop('styleId',None)
-    if plan.get('customTheme'):
-        import style_clone
-        recipe['customTheme']=style_clone.clean_theme(plan['customTheme'])
+    recipe = dict(q.get('recipe', {}), world=plan['world'], aspect=aspect, _workspace=str(root))
+    _look(plan,target,recipe)
+    if track=='avatar':
+        _avatar_source(root, plan, target, recipe)
     revoice = 'line' in q and _change_line(plan, index, q['line'])
+    changed = _revise_design(target,before,q,recipe,index,track,revoice)
     material = [] if revoice else ['master.wav']
     if revoice:
-        voice = _voice_recipe(plan, recipe)
+        voice = _voice_recipe(plan, recipe, target)
         recipe.pop('_elevenKey', None)
         files[folder/'master.wav'] = _identity(folder/'master.wav')
     offset = 0
@@ -247,23 +382,11 @@ def _redo(root, q):
             material.append('voice-%03d.wav' % i)
         if i != index:
             material.append(shot['clip'])
+        plate='overlay-%03d.jpg' % i
+        if (i!=index or not changed) and shot.get('layoutMode')=='media_overlay' and pipeline._safe(folder/plate).is_file():
+            material.append(plate)
     if offset != plan['frames'] or plan['fps'] != media.FPS:
         raise ValueError('分镜长度与配音不同步')
-    if q.get('visual') is not None:
-        target['visual'] = conductor.text(q['visual'])[:1600]
-    target.update(track=track, board=(int(target.get('board', 0)) + 1) % 3)
-    if track == 'code':
-        # Generate only this shot. The ordinary fallback path handles an invalid
-        # result; offline work uses a deterministic, editable local animation.
-        if recipe.get('engine','local') == 'local' and not recipe.get('motionEngine'):
-            body = ('kit.gear(0,0,.45,18,p*4);kit.orbitRing(0,0,.67,kit.aux,p)',
-                    'kit.dashedFrame(0,0,1.6,1.25,kit.aux,p);kit.loopTrack(0,0,.61,.4,p*2)',
-                    'kit.miniServer(0,0,.94,.84,p);kit.orbitRing(0,0,.75,kit.accent,p)')[target['board']]
-            target['code'] = 'export function createScene(kit,spec){return (frame,t,p)=>{'+body+'}}'
-        else:
-            target.pop('code', None)
-    else:
-        target.pop('code', None)
     revision = root / 'Films' / row['id'] / ('rev-' + uuid.uuid4().hex)
     revision.mkdir(mode=0o700)
     try:
@@ -271,7 +394,12 @@ def _redo(root, q):
             _clone(folder, revision, material)
         if revoice:
             _revoice(folder, revision, plan, index, voice)
-        conductor.shot_clip(revision, index, target, recipe, target['clip'])
+        if revoice and not changed and track=='video':
+            # Keep the purchased picture. Stretch/trim locally to the new reading.
+            media.normalize(pipeline._safe(folder/target['clip']),revision/target['clip'],target['frames'],aspect=aspect)
+            media.visual(revision/target['clip'],target['frames'],aspect=aspect)
+        else:
+            conductor.shot_clip(revision, index, target, recipe, target['clip'])
         if revoice:
             plan['physical'] = media.merge(revision, plan, revision/'film.mp4')
         else:
@@ -284,10 +412,18 @@ def _redo(root, q):
         updates = dict(folder=str(revision), path=str(revision/'film.mp4'), fallback=plan['fallback'])
         if revoice:
             updates['duration'] = plan['frames'] / media.FPS
-        return _commit(root, [(row, updates, files)])[0]
+        saved = _commit(root, [(row, updates, files)])[0]
     except Exception:
         shutil.rmtree(revision, ignore_errors=True)
         raise
+    # Do not roll back or delete an already committed revision if the optional
+    # feedback stream is busy, full or damaged.
+    try:
+        import style_library
+        style_library.record(root,row['id'],index,plan,before,target,revoice,changed)
+    except Exception:
+        saved['editNotice']='成片已保存，本次未能记录修改建议'
+    return saved
 
 
 def execute(root, q):

@@ -77,6 +77,12 @@ def clean_theme(theme):
     """Construct a fresh, path-free whitelist for the channel and film snapshots."""
     if not isinstance(theme, dict) or not re.fullmatch('style_[a-zA-Z0-9_-]{1,80}', str(theme.get('id', ''))):
         raise ValueError('画风编号无效')
+    version = theme.get('schemaVersion', 1)
+    if type(version) is not int or version not in (1, 2):
+        raise ValueError('请使用兼容的画风版本')
+    director = theme.get('director', {}) if version == 2 else {}
+    if not isinstance(director, dict):
+        raise ValueError('导演文法格式无效')
     palette, fonts, motion, m = (theme.get(k, {}) for k in ('palette', 'typography', 'motion', 'metrics'))
     if not all(isinstance(x, dict) for x in (palette, fonts, motion, m)):
         raise ValueError('画风数据有误')
@@ -87,25 +93,29 @@ def clean_theme(theme):
     drift, pace = motion.get('drift', [14, 8]), motion.get('cutPace', 'medium')
     if not isinstance(drift, list) or len(drift) != 2 or pace not in ('fast', 'medium', 'slow'):
         raise ValueError('请检查画风的镜头漂移与节奏')
-    frames = int(_number(m.get('frames', 0), 0, 240))
-    cuts = int(_number(m.get('cuts', 0), 0, 239))
+    frames = int(_number(m.get('frames', 0), 0, 36000 if version == 2 else 240))
+    cuts = int(_number(m.get('cuts', 0), 0, 36000 if version == 2 else 239))
     label = m.get('sourceLabel')
     if not isinstance(label, str) or not re.fullmatch(r'参考视频|[1-6] 张参考图', label):
         label = '本机参考'
     metrics = dict(brightness=_number(m.get('brightness', 0), 0, 255),
                    warmth=_number(m.get('warmth', 0), -255, 255),
                    strength=_number(m.get('strength', 0), 0, 1),
-                   averageShotSeconds=_number(m.get('averageShotSeconds', 0), 0, 120),
+                   averageShotSeconds=_number(m.get('averageShotSeconds', 0), 0, 150 if version == 2 else 120),
                    frames=frames, cuts=cuts, sourceLabel=label, contrast=round(ratio, 4),
                    tone=_text(m.get('tone', '自定义'), 16), motion=_text(m.get('motion', '自定义'), 16))
-    return dict(id=theme['id'], name=_text(theme.get('name'), 80), baseWorld=theme['baseWorld'],
+    base = dict(id=theme['id'], name=_text(theme.get('name'), 80), baseWorld=theme['baseWorld'],
                 palette=palette, metrics=metrics,
                 typography=dict(serifTitle=fonts.get('serifTitle') is True,
                                 titleScale=_number(fonts.get('titleScale', 1), .8, 1.25)),
                 motion=dict(drift=[_number(x, 0, 36) for x in drift], cutPace=pace,
                             pulse=_number(motion.get('pulse', .03), .005, .12)),
-                videoPromptPrefix=_text(theme.get('videoPromptPrefix')),
-                codeSceneHint=_text(theme.get('codeSceneHint')))
+                videoPromptPrefix=_text(director.get('videoPromptPrefix',theme.get('videoPromptPrefix'))),
+                codeSceneHint=_text(director.get('codeSceneHint',theme.get('codeSceneHint'))))
+    if version == 2:
+        from creation import extend
+        return extend(base, theme)
+    return base
 
 
 def _decode(source, video, temp, index):
@@ -277,11 +287,14 @@ def execute(root, q):
     action = q.get('action')
     styles = pipeline._safe(pipeline.workspace(root) / 'Styles')
     styles.mkdir(mode=0o700, parents=True, exist_ok=True)
+    import style_library
+    if action in style_library.ACTIONS:
+        return style_library.execute(root,q)
     if action == 'list':
         themes = []
         for path in sorted(styles.glob('style_*.json')):
             try:
-                if not pipeline._safe(path).is_file() or path.stat().st_size > 256 * 1024:
+                if not pipeline._safe(path).is_file() or path.stat().st_size > 512 * 1024:
                     continue
                 theme = clean_theme(json.loads(path.read_text(encoding='utf-8')))
                 if path.stem == theme['id']:
@@ -294,19 +307,32 @@ def execute(root, q):
     else:
         theme = clean_theme(q.get('theme'))
         if action == 'preview':
+            if theme.get('schemaVersion')==2:
+                import style_preview
+                return style_preview.render(styles,theme,q.get('aspect') or '16:9',q.get('topic',''))
             return _preview(styles, theme, q.get('aspect') or (q.get('recipe') or {}).get('aspect', '16:9'))
         if action == 'refine':
             theme = _refine(theme, q.get('recipe'))
+            if theme.get('schemaVersion')==2:
+                theme['director'].update({k:theme[k] for k in ('videoPromptPrefix','codeSceneHint')})
+                theme=clean_theme(theme)
         elif action == 'save':
-            from conductor import atomic
-            if q.get('copy') is True:
-                sources = _thumbs(styles, theme)
-                theme['id'] = 'style_' + uuid.uuid4().hex
-                folder = styles / theme['id'] / 'thumbs'
-                folder.mkdir(mode=0o700, parents=True)
-                for source in sources:
-                    shutil.copyfile(source, folder / Path(source).name)
-            atomic(pipeline._safe(styles / (theme['id'] + '.json')), theme)
+            with style_library.lock(styles):
+                existing=pipeline._safe(styles/(theme['id']+'.json'))
+                prior=clean_theme(style_library._read(existing)) if existing.exists() else {}
+                if theme.get('schemaVersion')==2:
+                    if not style_library.copyable(styles,prior,theme):
+                        raise ValueError('请通过标杆镜草案保存收藏')
+                    theme['revision']=1
+                if prior.get('schemaVersion')==2 or q.get('copy') is True or (existing.exists() and theme.get('schemaVersion')==2):
+                    sources = _thumbs(styles, theme)
+                    theme['id'] = 'style_' + uuid.uuid4().hex
+                    if theme.get('schemaVersion')==2:theme['revision']=1
+                    folder = styles / theme['id'] / 'thumbs'
+                    folder.mkdir(mode=0o700, parents=True)
+                    for source in sources:
+                        shutil.copyfile(source, folder / Path(source).name)
+                style_library._put(styles / (theme['id'] + '.json'), theme)
         else:
             raise ValueError('未知的画风操作')
     return dict(theme, thumbs=_thumbs(styles, theme))

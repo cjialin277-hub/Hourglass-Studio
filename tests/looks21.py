@@ -46,7 +46,7 @@ changed=box.job(op='redo',id=film['id'],expectedPath=film['path'],index=1,track=
 assert verify(changed)['customTheme']==plan['customTheme'] and changed['path']!=film['path']
 with patch.object(providers,'_render_vm') as render:
     providers.cloud(item['shots'][1],dict(recipe,videoModel='demo',imageModel='demo'),box.base/'v.mp4',None,180)
-    assert len(render.call_args_list)==2 and all(x.args[0]['prompt'].startswith(theme['videoPromptPrefix']) for x in render.call_args_list)
+    assert len(render.call_args_list)==2 and all(x.args[0]['prompt']==item['shots'][1]['visual']+' '+theme['videoPromptPrefix'] for x in render.call_args_list)
 with patch.object(providers,'_generate',return_value={'code':'fixture'}) as model:
     providers._scene(item['shots'][1],dict(recipe,motionEngine='opencode'))
     assert theme['codeSceneHint'] in model.call_args.args[0]

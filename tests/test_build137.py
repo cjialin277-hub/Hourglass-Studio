@@ -12,7 +12,7 @@ for tool in ('ffmpeg','ffprobe'):
             injected.append(tool)
             result+='\t/opt/homebrew/lib/fake-test.dylib (compatibility version 0.0.0)\n'
         return result
-    with tempfile.TemporaryDirectory() as tmp,patch.object(sp,'check_output',side_effect=output),patch.object(sys,'argv',['build.py','140',tmp]):
+    with tempfile.TemporaryDirectory() as tmp,patch.object(sp,'check_output',side_effect=output),patch.object(sys,'argv',['build.py','145',tmp]):
         try:runpy.run_path(str(root/'build.py'),run_name='__main__')
         except RuntimeError as exc:assert tool in str(exc) and '系统库' in str(exc)
         else:raise AssertionError('non-system dylib accepted')

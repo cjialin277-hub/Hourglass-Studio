@@ -10,7 +10,7 @@ def check(app):
     res=contents/"Resources"
     info=plistlib.loads((contents/"Info.plist").read_bytes())
     assert info==plistlib.loads((source/"Info.plist").read_bytes())
-    assert (info['CFBundleVersion'],info['CFBundleIdentifier'],info['CFBundleShortVersionString'])==('140','studio.oryn.channel.preview.b140','2.1.0')
+    assert (info['CFBundleVersion'],info['CFBundleIdentifier'],info['CFBundleShortVersionString'])==('145','studio.oryn.channel.preview.b145','2.2.0')
     sp.run(['codesign','--verify','--deep','--strict',app],check=True)
     files=[f for f in (source/'executor').rglob('*') if f.is_file()]
     assert set(p.name for p in res.glob('*.py'))==set(p.name for p in files if p.suffix=='.py')

@@ -3,19 +3,22 @@ import Security
 import LocalAuthentication
 import UniformTypeIdentifiers
 
-// Only a service identifier is serialized. Endpoints are fixed, never taken from imported topics.
+// Only public configuration is serialized. Credential values stay in the keychain and worker input.
 enum Direct {
+    static let oauthService="https://api.us.elevenlabs.io/v1/oauth/token"
     static let voiceService="https://api.elevenlabs.io/v1/text-to-speech"
     static let creativeService="https://api.elevenlabs.io/v1/mcp-creative"
     static let tikhubService="https://api.tikhub.io/api/v1"
     static func monitorKey(interactive:Bool)throws->String? {
         try Vault().readIfPresent(tikhubService,interactive:interactive)
     }
-    static let names = ["OpenAI","OpenRouter","DeepSeek","Gemini"]
+    static let names = ["OpenAI","OpenRouter","DeepSeek","Gemini","Custom"]
     static let urls = ["https://api.openai.com/v1","https://openrouter.ai/api/v1",
                        "https://api.deepseek.com/v1","https://generativelanguage.googleapis.com/v1beta/openai"]
-    static func address(_ name:String?) -> String? {
-        guard let i=names.firstIndex(of:name ?? names[0]) else{return nil}
+    static func display(_ service:String)->String {service=="Custom" ? "自定义兼容服务":service}
+    static func address(_ name:String?,custom:String?=nil) -> String? {
+        if name=="Custom"{return validatedCustomAddress(custom ?? "")}
+        guard let i=names.firstIndex(of:name ?? names[0]),urls.indices.contains(i) else{return nil}
         return urls[i]
     }
     struct Failure:LocalizedError {
@@ -36,21 +39,25 @@ enum Direct {
         static var fixture:Vault?
         // In the separately built test host, observe policy or simulate a native ACL result.
         static var readProbe:((String,Bool)->OSStatus?)?
+        static var rotationProbe:((Bool)->OSStatus?)?
         #endif
         #if KEYCHAIN_TEST
         private var isolated:SecKeychain?
         init(testService:String, chain:SecKeychain){service=testService;isolated=chain}
         #endif
         private func query(_ base:String)throws -> [String:Any] {
-            guard (Direct.urls+[Direct.voiceService,Direct.creativeService,Direct.tikhubService]).contains(base) else{throw Failure(info:"请选择受支持的服务。")}
-            let baseQuery:[String:Any]=[kSecClass as String:kSecClassGenericPassword,kSecAttrService as String:service,kSecAttrAccount as String:base]
+            let builtIn=(Direct.urls+[Direct.voiceService,Direct.creativeService,Direct.tikhubService,Direct.oauthService]).contains(base)
+            guard builtIn || Direct.validatedCustomAddress(base)==base else{throw Failure(info:"请选择受支持的服务。")}
+            let baseQuery:[String:Any]=[kSecClass as String:kSecClassGenericPassword,kSecAttrService as String:(builtIn ? service:service+".custom"),kSecAttrAccount as String:base]
             #if KEYCHAIN_TEST
             if let chain=isolated{return baseQuery.merging([kSecMatchSearchList as String:[chain]]){_,v in v}}
             #endif
             return baseQuery
         }
         func store(_ key:String, _ base:String)throws {
-            guard (1...4096).contains(key.utf8.count),key.utf8.allSatisfy({$0>32 && $0<127}) else {
+            if base==Direct.oauthService { _=try Direct.decodeOAuth(key) }
+            let maxLength=base==Direct.oauthService ? 65_536:4_096
+            guard (1...maxLength).contains(key.utf8.count),key.utf8.allSatisfy({$0>32 && $0<127}) else {
                 throw Failure(info:"密钥为空或含有空格，请重新填写。")
             }
             var q=try query(base)
@@ -64,9 +71,30 @@ enum Direct {
             if rc == errSecDuplicateItem, SecItemUpdate(try query(base) as CFDictionary,data as CFDictionary)==errSecSuccess{return}
             throw Failure(info:"未能保存到本机钥匙串，请检查访问权限。")
         }
+        // Never add an item on renewal: a user may have signed out mid-request.
+        func replaceOAuth(_ token:JSON)throws {
+            let safe=try Direct.checkedOAuth(token)
+            let bytes=try JSONSerialization.data(withJSONObject:safe,options:[.sortedKeys,.withoutEscapingSlashes])
+            var q=try query(Direct.oauthService)
+            let context=LAContext()
+            context.interactionNotAllowed=true
+            q[kSecUseAuthenticationContext as String]=context
+            let data=[kSecValueData as String:bytes]
+            #if KEYCHAIN_TEST
+            let code=Self.rotationProbe?(!context.interactionNotAllowed) ?? SecItemUpdate(q as CFDictionary,data as CFDictionary)
+            #else
+            let code=SecItemUpdate(q as CFDictionary,data as CFDictionary)
+            #endif
+            guard code==errSecSuccess else{
+                throw Failure(info:"ElevenLabs 续期未能写入钥匙串，请解锁后重新登录。")
+            }
+        }
         func contains(_ base:String)->Bool{
             guard var q=try? query(base) else{return false}
             q[kSecMatchLimit as String]=kSecMatchLimitOne
+            let context=LAContext()
+            context.interactionNotAllowed=true
+            q[kSecUseAuthenticationContext as String]=context
             q[kSecReturnAttributes as String]=true
             var result:CFTypeRef?
             return SecItemCopyMatching(q as CFDictionary,&result)==errSecSuccess
@@ -107,42 +135,51 @@ enum Direct {
     }
     // Inject only the services needed by this operation. Keys never enter RecipeSettings.
     static func prepared(_ r:JSON, includeWriting:Bool=true, includeMotion:Bool=true,
-                         voice:Bool=false, avatar:Bool=false, interactive:Bool=true, vault:Vault=Vault())throws->JSON {
+                         voice:Bool=false, avatar:Bool=false, interactive:Bool=true, hasAvatarImage:Bool=false, vault:Vault=Vault())throws->JSON {
         let engine=r["engine"] as? String ?? "local"
         let motion=r["motionEngine"] as? String ?? ""
         let usesAPI = (includeWriting && engine=="api") || (includeMotion && (motion=="api" || (motion.isEmpty && engine=="api")))
-        var result=r
+        var result=r.filter{!["_apiKey","_elevenKey","_creativeToken","_elevenOAuth"].contains($0.key)}
         if usesAPI{
-            guard let base=r["apiBase"] as? String,urls.contains(base) else{throw Failure(info:"请在设置中选择服务。")}
+            guard let base=r["apiBase"] as? String,urls.contains(base) || validatedCustomAddress(base)==base else{
+                throw Failure(info:"请在设置中选择服务或检查自定义 HTTPS 地址。")
+            }
             result["_apiKey"]=try vault.read(base,interactive:interactive)
         }
-        func mediaKey(_ endpoint:String,_ environment:String,_ name:String)throws -> String{
-            if let saved=try vault.readIfPresent(endpoint,interactive:interactive){return saved}
-            if let key=ProcessInfo.processInfo.environment[environment],!key.isEmpty{return key}
-            throw Failure(info:"请先在设置中配置 ElevenLabs "+name+"，或允许访问本机钥匙串。")
+        let speech=voice && ["eleven","elevenlabs"].contains(r["tts"] as? String ?? "")
+        if avatar && !hasAvatarImage && (r["presenter"] as? String ?? "").clean.isEmpty{
+            throw Failure(info:"请先在配方中选择主持人照片。")
         }
-        if voice && r["tts"] as? String=="eleven"{
-            result["_elevenKey"]=try mediaKey(voiceService,"ELEVENLABS_API_KEY","配音密钥")
-        }
-        if avatar {
-            guard !(r["presenter"] as? String ?? "").clean.isEmpty else{throw Failure(info:"请先在配方中选择主持人照片。")}
-            result["_creativeToken"]=try mediaKey(creativeService,"ELEVENLABS_CREATIVE_TOKEN","数字人授权")
+        if speech || avatar {
+            let credentials=try elevenCredentials(speech:speech,interactive:interactive,vault:vault)
+            let hasMCP=credentials["_elevenOAuth"] != nil || credentials["_creativeToken"] != nil
+            if avatar && !hasMCP{throw Failure(info:"请先登录 ElevenLabs 云端或配置数字人 Creative Token。")}
+            if speech && !hasMCP && credentials["_elevenKey"]==nil {
+                throw Failure(info:"请先登录 ElevenLabs 云端，或配置配音密钥。")
+            }
+            result.merge(credentials){_,v in v}
+            if speech && (r["voiceModel"] as? String ?? "").clean.isEmpty{
+                result["voiceModel"]=credentials["_elevenOAuth"]==nil ? "eleven_multilingual_v2":"eleven_v4"
+            }
         }
         return result
     }
     @discardableResult
-    static func configure(_ store:RecipeStore,service:String,key:String,writingModel:String?,vault:Vault=Vault())throws -> String{
+    static func configure(_ store:RecipeStore,service:String,key:String,writingModel:String?,customApiBase:String?=nil,vault:Vault=Vault())throws -> String{
         guard !store.protectedFile else{throw Failure(info:store.warning)}
-        guard let endpoint=address(service) else{throw Failure(info:"请选择服务商。")}
+        guard let endpoint=address(service,custom:customApiBase) else{
+            throw Failure(info:service=="Custom" ? "请输入有效的公开 HTTPS 地址。":"请选择服务商。")
+        }
         if let model=writingModel,model.clean.isEmpty{throw Failure(info:"请填写写稿模型 ID。")}
         if key.isEmpty{_ = try vault.read(endpoint)}else{try vault.store(key,endpoint)}
         let before=store.draft
         store.draft.service=service
+        store.draft.customApiBase=service=="Custom" ? endpoint:nil
         if let model=writingModel{store.draft.engine="api";store.draft.model=model.clean}
         // Incomplete fields are a normal part of editing. Keep the selection in
         // memory and let the recipe page commit all fields together when ready.
         if let issue=store.validation{
-            return "密钥已就绪，"+service+" 已选入草稿。"+issue+"请回频道配方补齐后点击「保存配方」。"
+            return "密钥已就绪，"+display(service)+" 已选入草稿。"+issue+"请回频道配方补齐后点击「保存配方」。"
         }
         guard store.save() else{
             store.draft=before
@@ -152,7 +189,19 @@ enum Direct {
     }
 }
 final class ConnectionForm:ObservableObject {
-    @Published var choice=Direct.names[0]
+    @Published private(set) var configured=false
+    func refreshKeyStatus(){
+        configured=endpoint.map(Direct.credentialSaved) ?? false
+    }
+    @Published var choice=Direct.names[0]{
+        didSet{if oldValue != choice{model="";secret="";note="";refreshKeyStatus()}}
+    }
+    @Published var customApiBase=""{
+        didSet{
+            if oldValue != customApiBase {secret="";note="";refreshKeyStatus()}
+        }
+    }
+    var endpoint:String?{Direct.address(choice,custom:customApiBase)}
     @Published var model=""
     @Published var secret=""
     @Published var note=""
@@ -160,12 +209,13 @@ final class ConnectionForm:ObservableObject {
     @Published var deleting=false
     func load(_ store:RecipeStore){
         choice=store.draft.service ?? Direct.names[0]
+        customApiBase=store.draft.customApiBase ?? ""
         model=store.draft.engine=="api" ? store.draft.model:""
-        secret="";note=""
+        secret="";note="";refreshKeyStatus()
     }
     func useKey(_ store:RecipeStore,writing:Bool){
-        defer{secret=""}
-        do{note=try Direct.configure(store,service:choice,key:secret,writingModel:writing ? model:nil)}
+        defer{secret="";refreshKeyStatus()}
+        do{note=try Direct.configure(store,service:choice,key:secret,writingModel:writing ? model:nil,customApiBase:customApiBase)}
         catch{note=error.localizedDescription}
     }
 }
@@ -173,7 +223,7 @@ struct DirectPane:View{
     @ObservedObject var store:RecipeStore
     @StateObject private var form=ConnectionForm()
     private var name:String{form.choice}
-    private var address:String{Direct.address(name) ?? ""}
+    private var address:String{form.endpoint ?? ""}
     private func importMetadata(){
         let picker=NSOpenPanel()
         picker.allowedContentTypes=[.json];picker.allowsMultipleSelection=false
@@ -210,30 +260,44 @@ struct DirectPane:View{
     }
     var body:some View{
         VStack(alignment:.leading,spacing:10){
-            Text("写稿与分镜").font(.headline)
-            Picker("服务",selection:Binding(get:{name},set:{n in
-                form.choice=n;form.model="";form.secret="";form.note=""
-            })){ForEach(Direct.names,id:\.self){Text($0).tag($0)}}
-            Text(address).lineLimit(1).font(.caption).foregroundStyle(muted)
-            TextField("写稿模型 ID · 仅动效使用时可留空",text:$form.model)
+            HStack{
+                Text("写稿与动效直连").font(.headline)
+                Spacer()
+                Label(form.configured ? "密钥已保存":"未配置密钥",systemImage:form.configured ? "checkmark.circle.fill":"key")
+                    .font(.caption).foregroundStyle(form.configured ? Color.green:muted)
+            }
+            Picker("服务",selection:$form.choice){
+                ForEach(Direct.names,id:\.self){Text(Direct.display($0)).tag($0)}
+            }
+            if name=="Custom"{
+                TextField("公开 HTTPS 服务地址，例如 https://api.siliconflow.cn/v1",text:$form.customApiBase)
+                    .accessibilityLabel("自定义兼容服务 HTTPS 地址")
+                Text(address.isEmpty ? "请填写不含账号、查询参数或片段的公开 HTTPS 地址。":"密钥仅用于 "+address)
+                    .font(.caption).foregroundStyle(address.isEmpty ? Color.orange:muted)
+                    .fixedSize(horizontal:false,vertical:true)
+            }else{Text(address).lineLimit(1).font(.caption).foregroundStyle(muted)}
+            HStack(spacing:6){
+                TextField("写稿模型 ID · 仅动效使用时可留空",text:$form.model)
+                TextModelChoices(model:$form.model,engine:"api",service:name)
+            }
             SecureField("API Key · 留空使用已保存的密钥",text:$form.secret)
             HStack{
                 Button("仅存服务与密钥"){form.useKey(store,writing:false)}.buttonStyle(.borderedProminent)
                 Button("启用写稿"){form.useKey(store,writing:true)}.disabled(form.model.clean.isEmpty)
-                Button("检查能力"){probe()}.disabled(form.model.clean.isEmpty)
+                Button("检查能力"){probe()}.disabled(form.model.clean.isEmpty || !form.secret.isEmpty).help("先保存密钥，再检查该服务的模型能力")
                 Spacer()
-                Button("移除"){form.deleting=true}.foregroundStyle(.red)
-            }
+                Button("移除"){form.deleting=true}.foregroundStyle(.red).disabled(!form.configured)
+            }.disabled(address.isEmpty)
             Text(form.note.isEmpty ? "使用直连时，选题和配方会发给所选服务并可能计费。检查能力仅查询模型信息。" : form.note)
                 .font(.caption).foregroundStyle(muted).fixedSize(horizontal:false,vertical:true)
             if !["local","api"].contains(store.draft.engine) {
                 Button("从客户端模型目录检查图片能力"){importMetadata()}.disabled(store.draft.model.isEmpty)
             }
         }.disabled(form.checking).onAppear{form.load(store)}
-        .alert("移除 "+name+" 的本机密钥？",isPresented:$form.deleting){
+        .alert("移除 "+(name=="Custom" ? address:name)+" 的本机密钥？",isPresented:$form.deleting){
             Button("取消",role:.cancel){}
             Button("移除",role:.destructive){
-                do{try Direct.Vault().remove(address);form.secret="";form.note="已从本机钥匙串移除。"}
+                do{try Direct.Vault().remove(address);form.refreshKeyStatus();form.secret="";form.note="已从本机钥匙串移除。"}
                 catch{form.note=error.localizedDescription}
             }
         }
@@ -256,7 +320,7 @@ struct MediaSecret:View{
     let endpoint:String
     let changed:()->Void
     @StateObject private var field=MediaAccess()
-    private let vault=Direct.Vault()
+    private var vault:Direct.Vault{Direct.Vault()}
     var body:some View{
         VStack(alignment:.leading,spacing:4){
             HStack{
@@ -267,7 +331,7 @@ struct MediaSecret:View{
                 Button("移除"){field.remove=true}.disabled(!field.exists)
             }
             if !field.note.isEmpty{Text(field.note).font(.caption).foregroundStyle(muted)}
-        }.onAppear{field.exists=vault.contains(endpoint)}
+        }.onAppear{field.exists=Direct.credentialSaved(endpoint)}
         .alert("移除 "+title+"？",isPresented:$field.remove){
             Button("取消",role:.cancel){}
             Button("移除",role:.destructive){
@@ -277,23 +341,13 @@ struct MediaSecret:View{
         }
     }
 }
-struct MediaPane:View{
-    @ObservedObject var m:ChannelModel
+struct TikHubPanel:View{
     var body:some View{
         VStack(alignment:.leading,spacing:9){
-            Text("配音与数字人 · ElevenLabs").font(.headline)
-            MediaSecret(title:"配音 API Key",endpoint:Direct.voiceService,changed:m.checkReady)
-            MediaSecret(title:"数字人 Creative Token",endpoint:Direct.creativeService,changed:m.checkReady)
-            Text("仅在制作对应内容时发送给服务商，可能计费。").font(.caption).foregroundStyle(muted)
-            HStack{
-                Button("检查 VidMuse 登录状态"){m.checkVidMuse()}.disabled(m.checkingVidMuse)
-                Text(m.vidMuseNote).font(.caption).foregroundStyle(muted).lineLimit(3)
-            }
-            Divider()
             Text("监控与数据回流 · TikHub").font(.headline)
             MediaSecret(title:"TikHub API Key",endpoint:Direct.tikhubService,changed:{})
             Text("免费订阅无需密钥。TikHub 请求可能计费，请在「管理监控源」设置每日上限。")
                 .font(.caption).foregroundStyle(muted)
-        }.disabled(m.busy)
+        }
     }
 }

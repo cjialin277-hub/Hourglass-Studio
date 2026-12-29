@@ -80,10 +80,11 @@ def portrait(work):
     assert [s['board'] for s in original['shots']]==[0,1,2]
     assert original['aspect']=='9:16' and original['physical']['resolution']=='1080x1920'
     print('PASS portrait film',round(time.monotonic()-before,3),original['physical'])
-    row=send(op='redo',id=row['id'],index=1,track='card',recipe=dict(recipe,aspect='16:9'),expectedPath=row['path'])
+    row=send(op='redo',id=row['id'],index=1,track='card',layoutMode='top_bottom',recipe=dict(recipe,aspect='16:9'),expectedPath=row['path'])
     revision=Path(row['folder'])
     revised=json.loads((revision/'clock.json').read_bytes())
-    assert revised['aspect']=='9:16' and revised['shots'][1]['board']==2
+    assert revised['aspect']=='9:16' and revised['shots'][1]['board']==1
+    assert revised['shots'][1]['layoutMode']=='top_bottom'
     assert digest(folder/'master.wav')==digest(revision/'master.wav')
     for i in range(3):
         path='clip-%03d.mp4'%i

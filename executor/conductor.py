@@ -1,7 +1,7 @@
 """One draft, one audio master, parallel pictures, a physical check and a human queue."""
 import hashlib, time, re, unicodedata, uuid, os, json, concurrent.futures, tempfile, shutil
 from pathlib import Path
-import providers, stage_webkit, media, pipeline, copy_rules
+import providers, stage_webkit, media, pipeline, copy_rules, director_plan, creation
 
 def atomic(path,data):
     with tempfile.NamedTemporaryFile(mode='w',dir=path.parent,delete=False) as f:
@@ -41,7 +41,7 @@ def topic_pool(topics):
         if source:seen.add('id:'+source)
         yield dict(item,title=title[:200])
 
-def make_shots(draft):
+def make_shots(draft,modern=False):
     shots=[]
     for row in draft.get('shots') or []:
         if not isinstance(row,dict) or not text(row.get('line')):continue
@@ -52,7 +52,14 @@ def make_shots(draft):
         if len(s['line'])>4096:raise ValueError('单镜口播超过 4096 字，请拆分')
         if s['track'] not in ('code','card','video','avatar'):s['track']='card'
         if not s['title']:s['title']=s['line'][:16]
+        s['cueWords']=media.cue_words(s,row.get('cueWords'))
+        if isinstance(row.get('labels'),list):
+            s['labels']=[text(v)[:24] for v in row['labels'][:6] if text(v)]
+        for k,limit in (('metric',24),('role',32)):
+            if text(row.get(k)):s[k]=text(row[k])[:limit]
         if s['track']=='code' and isinstance(row.get('code'),str):s['code']=row['code'][:50000]
+        if modern and row.get('layoutMode') in creation.LAYOUTS:s['layoutMode']=row['layoutMode']
+        if modern and row.get('component') in creation.COMPONENTS:s['component']=row['component']
         s['board']=len(shots)%3
         shots.append(s)
     if not shots or len(shots)>240:raise ValueError('没有可用的分镜台词或分镜过多')
@@ -69,6 +76,33 @@ def local_code(s):
           'kit.miniServer(0,0,.94,.84,p);kit.orbitRing(0,0,.75,kit.accent,p)')[choice]
     return 'export function createScene(kit,spec){return (frame,t,p)=>{'+body+'}}'
 
+def _pin_presenter(root,shot,recipe):
+    # Bind the exact bytes sent to the cloud to the original channel, even for
+    # legacy recipes with an external PNG. Never store the external path.
+    portrait=providers.presenter_bytes(recipe['presenter'])
+    sha=hashlib.sha256(portrait).hexdigest()
+    directory=pipeline._safe(root/'Presenters')
+    directory.mkdir(mode=0o700,exist_ok=True)
+    channel=recipe.get('channelId') or 'ch_default'
+    if not re.fullmatch(r'[a-zA-Z0-9_-]{1,128}',channel):
+        channel='ch_default'
+    name=channel+'-'+sha[:20]+'.jpg'
+    dest=pipeline._safe(directory/name)
+    if dest.exists():
+        if not dest.is_file() or dest.stat().st_size!=len(portrait) or dest.read_bytes()!=portrait:
+            raise ValueError('工作区中的主持人照片已损坏')
+    else:
+        with tempfile.NamedTemporaryFile(dir=directory,delete=False) as f:
+            try:
+                f.write(portrait)
+                f.close()
+                os.replace(f.name,dest)
+            finally:
+                Path(f.name).unlink(missing_ok=True)
+    shot.update(presenterRef=name,portraitSHA=sha)
+    return dict(recipe,_presenterJPEG=portrait)
+
+
 def shot_clip(folder,idx,s,recipe,name):
     started=time.monotonic()
     out=folder/name
@@ -76,27 +110,59 @@ def shot_clip(folder,idx,s,recipe,name):
     aspect=recipe.get('aspect','16:9')
     track=s['track']
     errors=[];mode=track;tries=0
+    modern=(recipe.get('customTheme') or {}).get('schemaVersion')==2
+    backdrop=None
+    if modern and track in ('code','card') and s.get('layoutMode')=='media_overlay':
+        plate=pipeline._safe(folder/('overlay-%03d.jpg'%idx))
+        if recipe.get('imageModel') or plate.exists():
+            try:
+                if not plate.exists():
+                    providers.overlay(s,recipe,plate)
+                if not 100<plate.stat().st_size<=8*1024*1024:
+                    raise ValueError('无效底图')
+                backdrop=plate.read_bytes()
+                if not backdrop.startswith(b'\xff\xd8\xff'):
+                    raise ValueError('底图需要转换')
+            except providers.Fatal:raise
+            except Exception as exc:
+                backdrop=None
+                errors.append(type(exc).__name__)
+                s['overlayFallback']=True
+            else:s.pop('overlayFallback',None)
+        else:s.pop('overlayFallback',None)
+    else:s.pop('overlayFallback',None)
     def local(code=''):
         theme = recipe.get('customTheme')
         stage_webkit.render(out,dict(s,code=code),frames,recipe.get('world','apple_white_lab'),
-                            aspect=aspect, **({'customTheme':theme} if theme else {}))
+                            aspect=aspect, **({'customTheme':theme} if theme else {}),
+                            **({'backdropImage':backdrop} if backdrop is not None else {}))
         media.visual(out,frames,aspect=aspect)
     def board():
-        nonlocal mode
-        mode='quick22'
+        nonlocal mode,backdrop
+        mode='semantic30' if modern else 'quick22'
+        if modern:
+            backdrop=None
+            s.setdefault('fallbackLayout',s.get('layoutMode','full_stage'))
+            s.setdefault('fallbackComponent',s.get('component','concept_focus'))
+            director_plan.fallback(s)
         local()
+    if track=='avatar':
+        s['avatarModel']=recipe.get('avatarModel') or 'heygen-avatar6'
     if track in ('video','avatar'):
         asset=folder/('source-%03d.mp4'%idx)
+        options=recipe
         def attempt(n):
-            nonlocal tries
+            nonlocal tries,options
             tries=n
-            providers.cloud(s,recipe,asset,folder/('voice-%03d.wav'%idx),frames)
+            if track=='avatar' and recipe.get('presenter') and not (s.get('avatarAsset') or s.get('presenterRef')):
+                options=_pin_presenter(pipeline.workspace(recipe['_workspace']),s,recipe)
+            providers.cloud(s,options,asset,folder/('voice-%03d.wav'%idx),frames)
             return True
         def fallback(exc):
             nonlocal mode
             errors.append(type(exc).__name__)
             poster=folder/('source-%03d.jpg'%idx)
-            if poster.is_file():
+            if not modern and poster.is_file():
                 try:
                     media.normalize(poster,out,frames,True,aspect=aspect)
                     media.visual(out,frames,aspect=aspect)
@@ -111,11 +177,19 @@ def shot_clip(folder,idx,s,recipe,name):
                 media.visual(out,frames,aspect=aspect)
             except Exception as exc:
                 fallback(exc)
+    elif s.get('overlayFallback'):
+        # Optional backdrop failed. Never submit another job or ask for a paid repair.
+        board()
     elif track=='code':
         motion=recipe.get('motionEngine') or recipe.get('engine','local')
+        if modern and s.get('localOnly'):motion='local'
         try:
             code=s.get('code')
-            if recipe.get('motionEngine')=='local' or (not code and motion=='local'):
+            if modern and not code and motion=='local':
+                # Run the same guarded parser and rendering path as a model scene.
+                code='export function createScene(kit,spec){return (frame,t,p)=>kit.semantic(frame,t,p)}'
+                s['code']=code
+            elif not modern and (recipe.get('motionEngine')=='local' or (not code and motion=='local')):
                 code=local_code(s)
                 s['code']=code
             tries=1
@@ -129,25 +203,50 @@ def shot_clip(folder,idx,s,recipe,name):
             errors.append(type(err).__name__)
             try:
                 if motion=='local':raise ValueError('本地板型')
+                tries=2
                 code=providers.fix_code(s,recipe,str(err)[:400])
                 if not code:raise ValueError('未得到修正代码')
-                tries=2;local(code);s['code']=code
+                local(code);s['code']=code
             except providers.Fatal:raise
             except Exception as exc:
                 errors.append(type(exc).__name__);board()
-    else:local()
-    s.update(clip=name,mode=mode,attempts=tries,errors=errors,substituted=mode in ('push','quick22'),
+    else:
+        try:local()
+        except Exception as err:
+            if backdrop is None:raise
+            errors.append(type(err).__name__)
+            board()
+    s.update(clip=name,mode=mode,attempts=tries,errors=errors,substituted=mode in ('push','quick22','semantic30'),
              renderSeconds=round(time.monotonic()-started,3))
     return s
 
+def freeze(root, recipe):
+    """Resolve the library once while holding the batch lock, never from a shot thread."""
+    import style_clone
+    selected = recipe.get('styleId')
+    raw = recipe.get('customTheme')
+    if str(selected).startswith('style_'):
+        if not re.fullmatch(r'style_[a-zA-Z0-9_-]{1,80}',selected):
+            raise ValueError('画风编号无效')
+        path = pipeline._safe(pipeline.workspace(root)/'Styles'/(selected+'.json'))
+        if path.exists():
+            if not path.is_file() or path.stat().st_size>creation.LIMIT:
+                raise ValueError('画风文件过大或损坏')
+            raw = json.loads(path.read_bytes())
+        elif not raw:
+            raise ValueError('找不到频道画风，请重新选择')
+    if raw is None:
+        return dict(recipe)
+    style = style_clone.clean_theme(raw)
+    if selected and style['id']!=selected:
+        raise ValueError('画风编号与所选文件不一致')
+    if style.get('schemaVersion')==2:
+        style['digest']=creation.digest(style)
+    return dict(recipe, customTheme=style, world=style['baseWorld'], styleId=style['id'])
+
+
 def produce(root,topic,recipe,batch):
     start=time.monotonic()
-    if recipe.get('customTheme'):
-        import style_clone
-        style = style_clone.clean_theme(recipe['customTheme'])
-        recipe = dict(recipe, customTheme=style, world=style['baseWorld'], styleId=style['id'])
-    elif str(recipe.get('styleId','')).startswith('style_'):
-        raise ValueError('找不到频道画风，请重新选择')
     aspect=recipe.get('aspect','16:9')
     if aspect not in ('16:9','9:16'):raise ValueError('画幅无效')
     ident=uuid.uuid4().hex
@@ -163,13 +262,17 @@ def produce(root,topic,recipe,batch):
     pipeline.save(root,row)
     try:
         draft=providers.draft(topic,recipe)
-        shots=make_shots(draft)
+        modern=(recipe.get('customTheme') or {}).get('schemaVersion')==2
+        shots=make_shots(draft,modern=modern)
+        if modern:
+            director_plan.plan(shots,recipe,manual=bool(topic.get('shots')))
+        recipe=dict(recipe,_workspace=str(root))
         row.update(total=len(shots),state='producing')
         pipeline.save(root,row)
-        def voice(n):providers.speak([s['line'] for s in shots],recipe,folder/'master.wav')
+        def voice(n):return providers.speak([s['line'] for s in shots],recipe,folder/'master.wav')
         def unavailable(err):raise ValueError('配音失败，请检查音色、订阅或余额') from err
-        providers.submit_poll_retry_or_fallback(voice,unavailable)
-        plan=media.clock(folder,shots)
+        alignment=providers.submit_poll_retry_or_fallback(voice,unavailable)
+        plan=media.clock(folder,shots,alignment)
         plan.update(origin)
         if recipe.get('customTheme'):
             plan['customTheme']=recipe['customTheme']
@@ -178,7 +281,7 @@ def produce(root,topic,recipe,batch):
         rules={k:template[k] for k in ('locked','forbiddenWords','fixedOpening','fixedClosing') if k in template}
         plan.update(aspect=aspect,title=row['title'],world=recipe.get('world','apple_white_lab'),
                     voice=recipe.get('voice') or 'Tingting',tts=recipe.get('tts','local'),
-                    voiceModel=recipe.get('voiceModel','eleven_multilingual_v2'),
+                    voiceModel=providers.voice_model(recipe) if recipe.get('tts') in ('eleven','elevenlabs') else 'eleven_multilingual_v2',
                     voiceRate=recipe.get('rate',210),copyRules=rules)
         with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
             it=iter(enumerate(shots))
@@ -208,6 +311,9 @@ def produce(root,topic,recipe,batch):
         raise
 
 def execute(root,q):
+    if q['op'] in ('produce','batch','automate','redo','canvas'):
+        # The cache is owned by this workspace, never selected by model or request fields.
+        q=dict(q,recipe=dict(q.get('recipe') or {},_workspace=str(pipeline.workspace(root))))
     if q['op']=='list':return pipeline.list_jobs(root)
     if q['op']=='canvas':
         import canvas
@@ -220,10 +326,18 @@ def execute(root,q):
     if q['op']=='feedback':
         import feedback
         return feedback.execute(root,q)
+    if q['op']=='styleAnalyze':
+        import style_session
+        return style_session.execute(root,q)
     if q['op']=='styleClone':
         import style_clone
         return style_clone.execute(root,q)
-    if q['op']=='vidmuseStatus':return providers.vidmuse_status()
+    if q['op'] in ('elevenOAuthLogin','elevenAccount','elevenVoices'):
+        import eleven_oauth
+        return eleven_oauth.execute(root,q)
+    if q['op'] in ('vidmuseLogin','vidmuseCatalog','vidmuseStatus'):
+        import vidmuse_catalog
+        return vidmuse_catalog.execute(root,q)
     if q['op']=='capabilities':
         return providers.capabilities(q.get('recipe',{}),probe=q.get('probe') is True)
     if q['op'] in ('jianying','relink'):
@@ -241,7 +355,7 @@ def execute(root,q):
                 return edit.execute(root,q)
             topic=next(topic_pool(q['topics']),None)
             if not topic:raise ValueError('没有可用标题或简介')
-            return produce(root,topic,q.get('recipe',{}),uuid.uuid4().hex)
+            return produce(root,topic,freeze(root,q.get('recipe',{})),uuid.uuid4().hex)
     if q['op']=='approve':
         import edit
         return edit.execute(root,q)
@@ -362,7 +476,7 @@ def _batch(root,q):
     topics=q.get('topics',[])
     if not isinstance(recipe0,dict) or not isinstance(topics,list):
         raise ValueError('请检查频道配方及选题列表')
-    recipe0={k:v for k,v in recipe0.items() if k!='_tikhubKey'}
+    recipe0=freeze(root,{k:v for k,v in recipe0.items() if k!='_tikhubKey'})
     channel=recipe0.get('channelId') or 'ch_default'
     root.mkdir(parents=True,exist_ok=True)
     start=time.monotonic()
@@ -447,7 +561,9 @@ def _batch(root,q):
         report['reason']=run()
     except providers.Fatal as e:
         message=str(e) or '服务授权或额度不可用'
-        for secret in (q.get('_tikhubKey'),recipe0.get('_apiKey'),recipe0.get('_creativeToken'),recipe0.get('_elevenKey')):
+        oauth=recipe0.get('_elevenOAuth')
+        for secret in (q.get('_tikhubKey'),recipe0.get('_apiKey'),recipe0.get('_creativeToken'),recipe0.get('_elevenKey'),
+                       *(oauth.values() if isinstance(oauth,dict) else [])):
             if isinstance(secret,str) and secret:
                 message=message.replace(secret,'***')
         report['reason']=message[:180]

@@ -8,7 +8,7 @@ class Sandbox:
         self.base=base=Path(directory).resolve()
         assert "Applications" not in app.parts and not base.exists()
         assert 'hourglass studio' not in str(base).lower()
-        assert plistlib.loads((app/'Contents/Info.plist').read_bytes())['CFBundleIdentifier']=='studio.oryn.channel.preview.b140'
+        assert plistlib.loads((app/'Contents/Info.plist').read_bytes())['CFBundleIdentifier']=='studio.oryn.channel.preview.b145'
         self.root=base/'root'
         self.helpers=app/'Contents/Helpers'
         self.resources=app/'Contents/Resources'

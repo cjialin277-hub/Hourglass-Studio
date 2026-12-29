@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 app=$1
 out=$2
 [[ "$app" == /* && "$out" == /* && "$app" != /Applications/* && "$out" != *'Hourglass Studio'* && ! -e "$out" ]] || exit 64
-test "$(plutil -extract CFBundleIdentifier raw -o - "$app/Contents/Info.plist")" = studio.oryn.channel.preview.b140
+test "$(plutil -extract CFBundleIdentifier raw -o - "$app/Contents/Info.plist")" = studio.oryn.channel.preview.b145
 mkdir -p "$out/home" "$out/log"
 export HOME="$out/home" CFFIXED_USER_HOME="$out/home" TMPDIR="$out/home/" PATH="$app/Contents/Helpers:/usr/bin:/bin:/usr/sbin:/sbin" LANG=en_US.UTF-8 ORYN_ISOLATED_PATH=1
 check_suite(){

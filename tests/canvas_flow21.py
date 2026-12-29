@@ -86,7 +86,7 @@ with patch.object(providers,'_http',side_effect=offline):
     for mode,refs,api in [('text_to_video',[], 'text_to_video'),('image_to_video',images[:1],'image_to_video'),('reference_to_video',images,'reference_to_video')]:
         providers.canvas_media(dict(kind='vidmuse_video',model='demo-video',mode=mode,duration=2), '测试画面', refs,box.base/(mode+'.mp4'),dict(recipe,customTheme={'videoPromptPrefix':'低角度'}))
         param=calls()[-1]
-        assert param['generation_type']==api and param['prompt'].startswith('低角度')
+        assert param['generation_type']==api and param['prompt']=='测试画面 低角度'
         assert param.get('image_urls',[])==list(map(str,refs))
     for n,api in enumerate(['text_to_image','image_to_image','images_to_image']):
         providers.canvas_media(dict(kind='vidmuse_image',model='demo-image'),'测试图像',images[:n],box.base/(api+'.jpg'),recipe)

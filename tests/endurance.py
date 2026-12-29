@@ -1,6 +1,7 @@
 """Fresh offline channel, five consecutive batches against one warm collection."""
 from pathlib import Path
-import json, time, sys, os, subprocess as sp, sqlite3, statistics, hashlib
+import json, time, sys, os, subprocess as sp, sqlite3, hashlib
+from unittest.mock import patch
 app, dest = (Path(p).resolve() for p in sys.argv[1:3])
 assert app.name=='Oryn.app' and 'Applications' not in app.parts and 'Hourglass Studio' not in dest.parts
 dest.mkdir(parents=True,exist_ok=True)
@@ -36,11 +37,19 @@ def run(q):
  return reply['value']
 assert run({'op':'readiness'})['ready']
 pool=[dict(zip(["title","summary"],x.split("|"))) for x in topics]
+pack=run(dict(op='styleClone',action='save',theme=dict(schemaVersion=2,id='style_endurance',name='夜间图解',
+ baseWorld='apple_white_lab',
+ palette=dict(base='#F4F2FF',surfaceDark='#8899BB',ink='#222539',accent='#EE5871',aux='#456493',warn='#CA3840',mint='#2FA192'),
+ director=dict(videoPromptPrefix='soft studio',codeSceneHint='说明主体与过程'))))
+assert pack['schemaVersion']==2
 rows=[]
+scene_count=first_pass=final_pass=substitutions=total_shots=0
+digests=set()
+baseline=124.777  # Build 143, same 20 topics under the parallel recheck runner.
 for index in range(5):
  group=[dict(zip(['title','summary'],x.split('|'))) for x in topics[index*4:index*4+4]]
  start=time.monotonic()
- result=run(dict(op='batch',count=4,topics=[{},pool[0],*pool,'超出目标不应启动'],recipe=dict(engine='local',voice='Tingting',world='apple_white_lab',rate=230)))
+ result=run(dict(op='automate',autoTarget=4,autoPullMonitor=False,topics=[{},pool[0],*pool,'超出目标不应启动'],recipe=dict(styleId=pack['id'],engine='local',voice='Tingting',world='apple_white_lab',rate=230)))
  elapsed=time.monotonic()-start
  assert result['alreadyMade']==4*index,result
  assert result['complete']==4 and result['reason']=='已达上限' and not result['skipped']
@@ -51,6 +60,22 @@ for index in range(5):
   assert f['state']=='awaiting_human'
   file=Path(f['path'])
   plan=json.loads((file.parent/'clock.json').read_bytes())
+  snap=plan['customTheme']
+  assert snap['id']==pack['id'] and snap['revision']==1 and len(snap['digest'])==64
+  digests.add(snap['digest'])
+  shots=plan['shots']
+  assert all(a['layoutMode']!=b['layoutMode'] for a,b in zip(shots,shots[1:]))
+  assert all(len({x['track'] for x in shots[i:i+3]})>1 for i in range(len(shots)-2))
+  assert f['fallback']==sum(bool(x['substituted']) for x in shots)
+  for shot in shots:
+   assert shot['track'] in ('code','card') and shot['attempts']<=2
+   total_shots+=1
+   substitutions+=shot['substituted']
+   if shot['track']=='code':
+    scene_count+=1
+    successful=shot['mode']=='code' and 'kit.semantic(' in shot.get('code','')
+    first_pass+=successful and shot['attempts']==1
+    final_pass+=successful and shot['attempts']<=2
   x=plan['physical']
   assert x['fps']==60 and x['resolution']=='1920x1080' and x['moving']>0 and x['audioSeconds']>0
   assert plan['voice']=='Tingting' and plan['world']=='apple_white_lab'
@@ -63,3 +88,40 @@ for index in range(5):
   assert c.execute('pragma integrity_check').fetchone()==('ok',)
   assert c.execute('select count(*) from films').fetchone()[0]==4*(index+1)
  (dest/'runs.json').write_text(json.dumps(dict(offline=True,engine='local',voice='Tingting',world='apple_white_lab',resolution='1920x1080',fps=60,fullDecode=len(rows)*4,dbBytes=db.stat().st_size,batches=rows),ensure_ascii=False,indent=2))
+
+assert len(digests)==1 and not (root/'Styles/Analysis').exists()
+assert scene_count>=20
+seconds=round(sum(x['seconds'] for x in rows),3)
+metrics=dict(clockDigest=next(iter(digests)),method='local deterministic scene via JSCore AST + WebKit, no remote models',
+             totalShots=total_shots,codeShots=scene_count,firstPass=first_pass,afterOneRepair=final_pass,
+             substitutions=substitutions,seconds=seconds,baseline143Seconds=baseline,
+             deltaPercent=round((seconds/baseline-1)*100,3))
+(dest/'ast144.json').write_text(json.dumps(metrics,indent=2))
+print('OFFLINE',metrics)
+assert first_pass/scene_count>=.90 and final_pass/scene_count>=.98 and substitutions/total_shots<=.10
+assert seconds<=1.15*baseline,'Offline throughput regressed by more than 15%'
+
+# Additional plate conversion/decoding is outside the 20-film timer. The only
+# simulated step is the paid image response. There is no fallback to the CLI.
+os.environ.clear()
+os.environ.update(env)
+os.environ['PATH']=str(app/'Contents/Helpers')+':'+env['PATH']
+sys.path.insert(0,str(app/'Contents/Resources'))
+import conductor, providers, media
+plates=dest/'overlay'
+plates.mkdir()
+recipe=dict(imageModel='fixture',world=pack['baseWorld'],customTheme=pack)
+png=media.ff('-f','lavfi','-i','testsrc2=size=640x360:rate=12','-frames:v','1','-f','image2pipe','-vcodec','png','-')
+def fake(params,raw,*_):
+ assert params['generation_type']=='text_to_image' and '无字概念底图' in params['prompt']
+ raw.write_bytes(png)
+with patch.object(providers,'_render_vm',side_effect=fake) as task,patch.object(providers,'_vm',side_effect=AssertionError):
+ for i,track in enumerate(('card','code')):
+  shot=dict(line='光线穿过玻璃。',title='光线折射',track=track,layoutMode='media_overlay',component='layered_cutaway',
+            fallbackLayout='split_left',fallbackComponent='dual_compare',frames=60,start=0)
+  media.cue_shot(shot)
+  result=conductor.shot_clip(plates,i,shot,recipe,f'clip-{i}.mp4')
+  assert not result['substituted'] and result['layoutMode']=='media_overlay'
+  assert (plates/f'overlay-{i:03}.jpg').read_bytes().startswith(b'\xff\xd8\xff')
+  print('PASS plate',track,media.visual(plates/f'clip-{i}.mp4',60))
+ assert task.call_count==2

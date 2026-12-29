@@ -52,10 +52,25 @@ enum LocalMedia {
         return rows.map { row in
             var item=row
             item["aspect"]=plan["aspect"] as? String ?? "16:9"
-            let tts=plan["tts"] as? String
+            let look=(row["renderedLook"] as? JSON) ?? [:]
+            let fallback:JSON?=row["styleId"]==nil ? plan["customTheme"] as? JSON:nil
+            let pack=(row["customTheme"] as? JSON) ?? (look["customTheme"] as? JSON) ?? fallback
+            item["renderedStyleId"]=(row["styleId"] as? String) ?? (look["styleId"] as? String) ?? (pack?["id"] as? String) ?? film.styleId
+            if let name=pack?["name"] as? String {
+                item["renderedStyleName"]=name
+                item["renderedRevision"]=pack?["revision"] as? Int
+            }
+            if pack?["schemaVersion"] as? Int==2,let rules=pack?["layout"] as? JSON {
+                let key=(item["aspect"] as? String)=="9:16" ? "allowed9x16":"allowed16x9"
+                item["layoutChoices"]=rules[key] as? [String]
+            }
+            let shotVoice=row["voiceSettings"] as? JSON
+            let source=shotVoice ?? plan
+            let tts=source["tts"] as? String
             item["originalTTS"]=tts=="elevenlabs" ? "eleven":tts
-            item["originalVoice"]=plan["voice"] as? String
-            item["originalRate"]=plan["voiceRate"] as? Int
+            item["originalVoice"]=source["voice"] as? String
+            item["originalVoiceModel"]=source["voiceModel"] as? String ?? "eleven_multilingual_v2"
+            item["originalRate"]=shotVoice?["rate"] as? Int ?? plan["voiceRate"] as? Int
             return item
         }
     }
@@ -107,7 +122,7 @@ final class ChannelModel:ObservableObject {
     let monitor=MonitorModel()
     let canvas=CanvasModel()
     private var diskTopics=""
-    @Published var tab=0
+    @Published var tab=0 {didSet{if tab != 1 {manualPackId=""}}}
     @Published var topics=sampleTopics
     @Published var status=""
     @Published var busy=false
@@ -136,7 +151,9 @@ final class ChannelModel:ObservableObject {
     @Published var player:AVPlayer?
     @Published var shots=[JSON]()
     @Published var index=0
-    @Published var planning=false
+    @Published var planning=false {didSet{if !planning {manualPackId=""}}}
+    @Published var manualPackId=""
+    @Published private(set) var manualPacks=[JSON]()
     @Published var draft=[DraftShot]()
     @Published var message=""
     @Published var diagnostic=false
@@ -151,6 +168,17 @@ final class ChannelModel:ObservableObject {
     @Published var sampleVoice=""
     @Published var sampleChinese=true
     @Published var visualChange=""
+    @Published var layoutChange=""
+    var shotLayouts:[String] {
+        guard shots.indices.contains(index),
+              ["card","code"].contains(shots[index]["track"] as? String ?? "") else{return []}
+        let shot=shots[index]
+        let portrait=shot["aspect"] as? String=="9:16"
+        return (shot["layoutChoices"] as? [String] ?? []).filter{
+            Self.layoutNames[$0] != nil && !(portrait && $0=="split_left")
+        }
+    }
+    static let layoutNames=["full_stage":"全屏","split_left":"左右分屏","top_bottom":"上下对照","media_overlay":"底图叠层","hero_data":"数字特写"]
     @Published private var editedLine:String?
     var lineChange:String {
         get {editedLine ?? chapter}
@@ -160,8 +188,6 @@ final class ChannelModel:ObservableObject {
         shots.indices.contains(index) && ["local","eleven"].contains(shots[index]["originalTTS"] as? String ?? "") &&
         !(shots[index]["originalVoice"] as? String ?? "").isEmpty && shots[index]["originalRate"] as? Int != nil
     }
-    @Published var vidMuseNote="尚未检查"
-    @Published var checkingVidMuse=false
     @Published var nextWorkspace=""
     private var checkVersion=0
     @Published var reviewing=false
@@ -174,7 +200,7 @@ final class ChannelModel:ObservableObject {
     }
     func reloadChannel(){
         stopReview();shelf.pause();film=nil;player=nil;files=[];shots=[];draft=[];planning=false;index=0
-        allowRepeat=false;status="";visualChange="";editedLine=nil
+        allowRepeat=false;status="";visualChange="";layoutChange="";editedLine=nil
         topics=LocalMedia.file(topicURL.path).flatMap{try? String(contentsOf:$0,encoding:.utf8)} ?? ""
         diskTopics=topics;monitor.attach(self)
         refresh();checkReady()
@@ -214,7 +240,7 @@ final class ChannelModel:ObservableObject {
         checkVersion+=1
         let n=checkVersion, settings=recipes.draft
         sampleVoice="";ready=false
-        let known=settings.tts=="eleven" && Direct.Vault().contains(Direct.voiceService)
+        let known=settings.tts=="eleven" && Direct.hasElevenCredential()
         Portal.submit(["op":"readiness","voice":settings.voice,"tts":settings.tts,"hasElevenKey":known]){r in
             guard n==self.checkVersion else{return}
             let v=r["value"] as? JSON
@@ -222,14 +248,6 @@ final class ChannelModel:ObservableObject {
             self.sampleVoice=v?["sampleVoice"] as? String ?? ""
             self.sampleChinese=v?["sampleChinese"] as? Bool ?? true
             self.readiness=v?["message"] as? String ?? r["error"] as? String ?? "请检查本机组件"
-        }
-    }
-    func checkVidMuse(){
-        guard !checkingVidMuse,!busy else{return}
-        checkingVidMuse=true;vidMuseNote="正在检查"
-        Portal.submit(["op":"vidmuseStatus"]){r in
-            self.checkingVidMuse=false
-            self.vidMuseNote=(r["value"] as? JSON)?["message"] as? String ?? "未能检查登录状态"
         }
     }
     func workspaceSelection(_ reset:Bool){
@@ -340,7 +358,7 @@ final class ChannelModel:ObservableObject {
         shelfVersion+=1
         let tag=shelfVersion
         planning=false
-        visualChange="";editedLine=nil;index=shot;film=next
+        visualChange="";layoutChange="";editedLine=nil;index=shot;film=next
         player=shelf.load(next)
         if player==nil && !quiet && !automating {message="找不到工作区中的成片。"}
         shots=[]
@@ -366,12 +384,22 @@ final class ChannelModel:ObservableObject {
     func seek(_ i:Int){
         guard shots.indices.contains(i) else{return}
         stopReview()
-        if i != index{visualChange="";editedLine=nil}
+        if i != index{visualChange="";layoutChange="";editedLine=nil}
         index=i
         player?.pause()
         player?.seek(to:CMTime(value:Int64(shots[i]["start"] as? Int ?? 0),timescale:60),toleranceBefore:.zero,toleranceAfter:.zero)
     }
+    func loadManualPacks(){
+        Portal.submit(["op":"styleClone","action":"list"]){[weak self] reply in
+            guard let self,self.planning,self.tab==1 else{return}
+            guard let list=reply["value"] as? [JSON] else{
+                self.message=reply["error"] as? String ?? "读取共享创作包失败。";return
+            }
+            self.manualPacks=list.filter{$0["schemaVersion"] as? Int==2}
+        }
+    }
     func newPlan(){
+        manualPackId=""
         let top=pool.first ?? [:]
         var lines=[String](), sentence=""
         for ch in top["summary"] as? String ?? "" {
@@ -432,6 +460,16 @@ final class ChannelModel:ObservableObject {
         recipe["engine"]="local"
         return [["title":title,"shots":records]]
     }
+    func productionRecipe(planned:Bool)->JSON? {
+        var recipe=recipes.recipe
+        guard planned,!manualPackId.isEmpty else{return recipe}
+        guard let pack=recipes.readStyle(manualPackId),pack["schemaVersion"] as? Int==2 else{return nil}
+        // This override never carries channel, model, track permission or credential choices.
+        recipe["styleId"]=manualPackId
+        recipe["customTheme"]=pack
+        recipe["world"]=pack["baseWorld"]
+        return recipe
+    }
     func start(_ planned:Bool=false,one:Bool=false){
         guard !busy else{return}
         let automatic = !planned && !one
@@ -441,7 +479,9 @@ final class ChannelModel:ObservableObject {
         guard storeTopics(quiet:automatic) else{return}
         if let issue=recipes.validation{fail(issue);return}
         if recipes.dirty && !recipes.save(){fail("请先检查频道配方。");return}
-        var recipe=recipes.recipe
+        guard var recipe=productionRecipe(planned:planned) else{
+            fail("找不到本次选用的创作包，请重新选择。");loadManualPacks();return
+        }
         if recipes.draft.tts=="local" {
             guard !sampleVoice.isEmpty else{fail("请等待本机音色检查完成或安装系统音色。");checkReady();return}
             recipe["voice"]=sampleVoice
@@ -475,7 +515,7 @@ final class ChannelModel:ObservableObject {
             return
         }
         let repeatOnce=planned || allowRepeat
-        if !planned{allowRepeat=false}
+        if !planned{allowRepeat=false}else{manualPackId=""}
         if automatic {automate(inputs,recipe,pull:pull,repeatOnce:repeatOnce,monitorKey:monitorKey)}
         else {produce(inputs,recipe,1,repeatOnce:repeatOnce)}
     }
@@ -625,6 +665,7 @@ final class ChannelModel:ObservableObject {
         if let issue=recipes.validation{message=issue;return}
         if index==i && !visualChange.clean.isEmpty{q["visual"]=visualChange.clean}
         let kind=track ?? shots[i]["track"] as? String ?? "card"
+        if index==i,["card","code"].contains(kind),shotLayouts.contains(layoutChange) {q["layoutMode"]=layoutChange}
         let changed=index==i && lineChange.clean != chapter.clean
         var recipe=recipes.recipe
         if changed {
@@ -633,11 +674,14 @@ final class ChannelModel:ObservableObject {
             q["line"]=lineChange.clean
             recipe["tts"]=shots[i]["originalTTS"]
             recipe["voice"]=shots[i]["originalVoice"]
+            recipe["voiceModel"]=shots[i]["originalVoiceModel"]
             recipe["rate"]=shots[i]["originalRate"]
         }
-        do{q["recipe"]=try Direct.prepared(recipe,includeWriting:false,includeMotion:kind=="code",voice:changed,avatar:kind=="avatar")}
+        let needsNewCode=kind=="code" && ((shots[i]["track"] as? String) != "code" || q["visual"] != nil)
+        do{q["recipe"]=try Direct.prepared(recipe,includeWriting:false,includeMotion:needsNewCode,voice:changed,avatar:kind=="avatar",
+                                  hasAvatarImage:shots[i]["avatarAsset"] as? String != nil || shots[i]["presenterRef"] as? String != nil)}
         catch{message=error.localizedDescription;return}
-        if index != i{visualChange="";editedLine=nil}
+        if index != i{visualChange="";layoutChange="";editedLine=nil}
         stopReview()
         self.index=i
         player?.pause()

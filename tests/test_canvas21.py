@@ -207,6 +207,88 @@ class Canvas(unittest.TestCase):
         self.assertTrue((self.folder/'.canvas.lock').is_file())
         self.assertEqual(pipeline.list_jobs(self.root), [])
 
+    def test_avatar_reuse(self):
+        with patch.object(providers,'_avatar',side_effect=lambda opts,out,voice,seconds:shutil.copyfile(self.video,out)) as tool:
+            self.save([card('s','script_shot',line='first'),card('p','character'),card('a','avatar',line='ignored',tts='eleven',voice='fixture')],
+                      [wire('s','a','script'),wire('p','a','image')])
+            recipe={'voiceModel':'eleven_v3'}
+            self.request('import',nodeId='p',path=str(self.pic))
+            def go(bought):
+                self.request('run',nodeId='a',recipe=recipe)
+                n=self.get('a')
+                self.assertEqual(n['state'],'ready',n)
+                self.assertEqual(self.speech.call_count,bought)
+                self.assertEqual(n['audioMeta']['voiceModel'],recipe['voiceModel'])
+                self.assertTrue(any(x['codec_type']=='audio' for x in media.probe(self.folder/n['assetPath'])['streams']))
+            go(1)
+            self.assertEqual(self.speech.call_args.args[0],['first'])
+            self.get('a')['prompt']='lively';self.save();go(1)
+            self.get('a')['avatarModel']='newmodel';self.save();go(1)
+            self.request('import',nodeId='p',path=str(self.pic));go(1)
+            self.get('s')['line']='next';self.save();go(2)
+            self.get('a')['prompt']='turn';recipe['voiceModel']='eleven_v4';self.save();go(3)
+            self.assertEqual(tool.call_count,6)
+            self.assertNotIn(str(self.pic),(self.folder/'board.json').read_text())
+    
+    def test_avatar_archived(self):
+        import hashlib
+        source=self.root/'face.png'
+        shutil.copyfile(self.pic,source)
+        recipe={'presenter':str(source),'avatarModel':'heygen-avatar6-turbo','voice':'Custom','voiceModel':'eleven_v4'}
+        with patch.object(providers,'_avatar',side_effect=lambda opts,out,voice,seconds:shutil.copyfile(self.video,out)) as tool:
+            self.save([card('a','avatar',line='first',tts='eleven'),card('out','sequence_out')],[wire('a','out','video')])
+            with patch.object(canvas,'_thumb',side_effect=ValueError('failed')):
+                self.request('run',nodeId='a',recipe=recipe)
+                self.assertEqual(self.get('a')['state'],'failed')
+            source.unlink()
+            self.request('run',nodeId='a',force=True,recipe=recipe)
+            row=self.get('a')
+            self.assertEqual(row['state'],'ready',row)
+            self.assertEqual(self.speech.call_count,1)
+            self.assertEqual(tool.call_count,1)
+            data=(self.folder/row['renderedPortrait']).read_bytes()
+            self.assertEqual(row['renderedPortrait'],'assets/presenter-'+hashlib.sha256(data).hexdigest()+'.jpg')
+            self.assertEqual(tool.call_args.args[0]['_presenterJPEG'],data)
+            self.request('run',nodeId='out',recipe=dict(recipe,voice='Different',avatarModel='different'))
+            self.assertEqual(self.get('out')['state'],'ready',self.get('out'))
+            job=pipeline.get(self.root,self.get('out')['filmId'])
+            shot=json.loads((Path(job['folder'])/'clock.json').read_text())['shots'][0]
+            self.assertEqual(shot['voiceSettings']['voice'],'Custom')
+            self.assertEqual(shot['avatarModel'],'heygen-avatar6-turbo')
+            self.assertEqual(shot['avatarAsset'],row['renderedPortrait'])
+            self.assertNotIn(str(self.root),str(shot))
+
+    def test_avatar_reject(self):
+        self.save([card('a','avatar',line='test')],[])
+        self.request('run',nodeId='a')
+        self.assertIn('请连接角色参考图',self.get('a')['error'])
+        self.speech.assert_not_called()
+        self.get('a')['avatarModel']='wrong id'
+        with self.assertRaises(ValueError):self.save()
+        with self.assertRaises(PermissionError):
+            providers.presenter_bytes(self.folder/'Library/Application Support/Hourglass Studio/synthetic.png')
+        linked=self.folder/'face.png';linked.symlink_to(self.pic)
+        with self.assertRaises(ValueError):
+            providers.presenter_bytes(linked)
+
+    def test_voice_model_invalidation_and_nested_secret(self):
+        self.save([card('a','local_stage',line='试听',tts='eleven',voice='fixture',voiceModel='eleven_v4')],[])
+        self.request('runAll')
+        self.assertEqual(self.speech.call_args.args[1]['voiceModel'],'eleven_v4')
+        self.assertTrue(self.get('a')['audioPath'])
+        self.get('a')['voiceModel']='eleven_v3'
+        self.save()
+        self.assertFalse(self.get('a')['audioPath'])
+        self.request('runAll')
+        self.assertEqual(self.speech.call_count,2)
+        self.assertEqual(self.speech.call_args.args[1]['voiceModel'],'eleven_v3')
+        self.get('a')['voiceModel']='bad/id'
+        with self.assertRaises(ValueError):
+            self.save()
+        for v in ['test_access_value','test_refresh_value']:
+            text=canvas._message(ValueError('错误 '+v),{'_elevenOAuth':dict(access='test_access_value',refresh='test_refresh_value')})
+            self.assertNotIn(v,text)
+
     def test_local_audio_mux_multi_audio_labels_and_output(self):
         self.save([card('s', 'script_shot', line='联动台词'), card('a', 'local_stage'),
                    card('b', 'local_stage', line='另一个声部'), card('final', 'sequence_out')],

@@ -39,8 +39,9 @@ struct Studio:View {
                 Spacer()
                 Circle().fill(m.busy ? .orange:Color(red:0.05,green:0.62,blue:0.4)).frame(width:8,height:8)
                 Text(m.automationPhase=="waiting" ? "自动化待命":m.busy ? "制作中":"本机工作区").font(.system(size:13,weight:.medium)).foregroundStyle(muted)
-                Button{m.diagnostic.toggle()}label:{Image(systemName:"gearshape").font(.system(size:17)).frame(width:28,height:30)}
-                  .buttonStyle(.plain).help("设置").popover(isPresented:$m.diagnostic){SettingsPane(m:m)}
+                Button{m.recipes.settingsFocus="direct";m.diagnostic.toggle()}label:{
+                    Label("模型与密钥设置",systemImage:"gearshape").font(.system(size:13,weight:.medium)).fixedSize()
+                }.buttonStyle(.bordered).popover(isPresented:$m.diagnostic){SettingsPane(m:m,focus:m.recipes.settingsFocus)}
             }.padding(.leading,92).padding(.trailing,26).frame(height:72).background(.white)
             Divider()
             Group{
@@ -67,13 +68,35 @@ struct Studio:View {
 }
 struct SettingsPane:View{
     @ObservedObject var m:ChannelModel
+    var focus="direct"
+    private let sections=[("direct","写稿与动效"),("eleven","ElevenLabs"),("vidmuse","VidMuse"),("tikhub","TikHub")]
+    private func card<Body:View>(_ id:String,@ViewBuilder _ content:()->Body)->some View{
+        content().frame(maxWidth:.infinity,alignment:.leading).padding(16).panel().id(id)
+    }
     var body:some View {
-        ScrollView { VStack(alignment:.leading,spacing:15){
-            Text("工作区设置").font(.title2.bold())
-            DirectPane(store:m.recipes).disabled(m.busy)
-            Divider()
-            MediaPane(m:m)
-            Divider()
+        ScrollViewReader{scroll in
+            VStack(alignment:.leading,spacing:12){
+                HStack {
+                    Text("模型与密钥设置").font(.title2.bold())
+                    Spacer()
+                    ForEach(sections,id:\.0){entry in
+                        Button(entry.1){withAnimation{scroll.scrollTo(entry.0,anchor:.top)}}.controlSize(.small)
+                    }
+                }.padding(.horizontal,18).padding(.top,16)
+                ScrollView{
+                    VStack(alignment:.leading,spacing:14){
+                        card("direct"){DirectPane(store:m.recipes).disabled(m.busy)}
+                        card("eleven"){ElevenPanel(changed:m.checkReady,disabled:m.busy || m.canvas.isRunning)}
+                        card("vidmuse"){VidMusePanel(disabled:m.busy || m.canvas.isRunning)}
+                        card("tikhub"){TikHubPanel().disabled(m.busy)}
+                        workspace.padding(.horizontal,8)
+                    }.padding(.horizontal,16).padding(.vertical,3).padding(.bottom,16)
+                }.onAppear{if focus != "direct"{DispatchQueue.main.async{scroll.scrollTo(focus,anchor:.top)}}}
+            }.background(fog)
+        }.frame(width:572,height:640)
+    }
+    private var workspace:some View{
+        VStack(alignment:.leading,spacing:12){
             Text("当前工作区").font(.headline)
             Text(Package.home.path).font(.caption).textSelection(.enabled)
             if Package.env["ORYN_WORKSPACE"]==nil{
@@ -99,7 +122,7 @@ struct SettingsPane:View{
                     Button("重新读取工单"){m.refresh()}
                 }.frame(maxWidth:.infinity,alignment:.leading).padding(.top,8)
             }
-        }.padding(22)}.frame(width:458,height:560)
+        }
     }
 }
 struct Heading:View {
@@ -121,7 +144,9 @@ struct TopicsPane:View{
             VStack(alignment:.leading,spacing:12){
                 Heading(icon:"slider.horizontal.3",name:"频道配方",desc:"锁定声音、文案和视觉空间")
                 Divider()
-                RecipePanel(store:m.recipes,onVoiceChange:m.checkReady).disabled(m.busy).frame(maxWidth:.infinity,maxHeight:.infinity)
+                RecipePanel(store:m.recipes,onVoiceChange:m.checkReady,configure:{target in
+                    m.recipes.settingsFocus=target;m.diagnostic=true
+                },localReady:!m.sampleVoice.isEmpty).disabled(m.busy).frame(maxWidth:.infinity,maxHeight:.infinity)
             }.padding(20).frame(width:455).panel()
             VStack(alignment:.leading,spacing:16){
                 HStack {
@@ -228,6 +253,22 @@ struct EditPane:View{
 struct DraftPane:View{
     @ObservedObject var m:ChannelModel
     var body:some View{
+        HStack(spacing:10){
+            Label("本次画风",systemImage:"swatchpalette").fontWeight(.medium)
+            Picker("本次画风",selection:$m.manualPackId){
+                Text("跟随频道").tag("")
+                ForEach(m.manualPacks.indices,id:\.self){i in
+                    let pack=m.manualPacks[i]
+                    Text(StyleCloneModel.menuTitle(pack)).tag(pack["id"] as? String ?? "")
+                }
+                if !m.manualPackId.isEmpty && !m.manualPacks.contains(where:{$0["id"] as? String==m.manualPackId}){
+                    Text("请选择有效创作包").tag(m.manualPackId)
+                }
+            }.labelsHidden().frame(maxWidth:270)
+            Button{m.loadManualPacks()}label:{Image(systemName:"arrow.clockwise")}.help("刷新共享创作库")
+            Spacer()
+            Text("仅用于本条，离开后恢复频道画风。").font(.caption).foregroundStyle(muted)
+        }.disabled(m.busy).onAppear{m.loadManualPacks()}.onDisappear{m.manualPackId=""}
         List{
             ForEach($m.draft){$s in
                 HStack(spacing:12){

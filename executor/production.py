@@ -25,6 +25,10 @@ def terminate(signum, _frame):
         stop = getattr(sys.modules.get("providers"), "stop_children", None)
         if stop:
             stop()
+        for module in ('style_analyze','style_session'):
+            cleanup = getattr(sys.modules.get(module), 'cleanup', None)
+            if cleanup:
+                cleanup()
     finally:
         os._exit(128 + signum)
 
@@ -68,10 +72,14 @@ def readiness(root,q=None):
         data=b''
     voice=match_voice(data,q.get('voice',''))
     chinese=voice_options(data).get(voice,'').startswith(('zh','yue','cmn'))
-    cloud=q.get('tts')=='eleven'
-    ready=(q.get('hasElevenKey') is True or bool(os.getenv('ELEVENLABS_API_KEY'))) if cloud else bool(voice)
+    cloud=q.get('tts') in ('eleven','elevenlabs')
+    credentials = (any(q.get(k) is True for k in ('hasElevenKey','hasElevenOAuth','hasCreativeToken'))
+                   or any(q.get(k) for k in ('_elevenKey','_creativeToken'))
+                   or (isinstance(q.get('_elevenOAuth'),dict) and q['_elevenOAuth'].get('access'))
+                   or os.getenv('ELEVENLABS_API_KEY') or os.getenv('ELEVENLABS_CREATIVE_TOKEN'))
+    ready=bool(credentials) if cloud else bool(voice)
     return dict(ready=ready,sampleVoice=voice,sampleChinese=chinese,cloud=cloud,localReady=bool(voice),
-                message=('ElevenLabs 已配置，未联网验证' if ready else '请在设置中保存 ElevenLabs 配音密钥')
+                message=('ElevenLabs 已配置，未联网验证' if ready else '请登录 ElevenLabs 或在设置中保存配音凭据')
                         if cloud else ('本机配音与白棚动画已就绪 · '+voice if voice else '请先安装系统音色'))
 
 
@@ -108,11 +116,38 @@ def error(exc):
     return dict(ok=False, error=str(exc)[:350], kind=type(exc).__name__)
 
 
-def request(root, q, mode="--job"):
+def _exchange(event):
+    # Reserved NDJSON frames on the private app pipes. Never log a grant, or put
+    # it into a film/board/batch result. Wait for persistence before resuming.
+    print(json.dumps(event, separators=(",", ":")), flush=True)
+    reply = json.loads(sys.stdin.buffer.readline(65537))
+    if not isinstance(reply,dict) or reply.get("ok") is not True:
+        raise ValueError("OAuth persistence not acknowledged")
+    return reply.get("_elevenOAuth")
+
+
+def request(root, q, mode="--job", exchange=None):
+    owner = q if mode=="--job" and isinstance(q,dict) else {}
+    if isinstance(owner.get("recipe"),dict):
+        owner = owner["recipe"]
+    record = owner.get("_elevenOAuth")
+    prior = dict(record) if isinstance(record,dict) else None
+    if prior and exchange:
+        from eleven_oauth import JobCredential
+        record = owner["_elevenOAuth"] = JobCredential(record, exchange)
     try:
-        return dict(ok=True, value=dispatch(root, q, mode))
+        reply = dict(ok=True, value=dispatch(root, q, mode))
     except Exception as exc:
-        return error(exc)
+        reply = error(exc)
+    if prior and record != prior:
+        if not exchange:
+            # One-shot CLI clients get one reply, including on downstream failure.
+            reply["_elevenOAuth"] = {key:record[key] for key in ("access","refresh","expiry")}
+        elif isinstance(reply.get("value"),dict):
+            # Account/voice helpers also support direct calls. Suppress their
+            # second copy so a late UI callback cannot undo a newer login.
+            reply["value"].pop("_elevenOAuth",None)
+    return reply
 
 
 def serve(root, mode):
@@ -128,7 +163,8 @@ def serve(root, mode):
                     line = source.readline(LIMIT + 1)
                 raise ValueError("单次请求超过 8 MB")
             q = json.loads(line.decode("utf-8"))
-            reply = request(root, q, mode)
+            stream = mode=="--job" and isinstance(q,dict) and q.pop("_streamOAuth",False) is True
+            reply = request(root, q, mode, _exchange if stream else None)
             encoded = json.dumps(reply, allow_nan=False, separators=(",", ":"))
         except Exception as exc:
             encoded = json.dumps(error(exc))

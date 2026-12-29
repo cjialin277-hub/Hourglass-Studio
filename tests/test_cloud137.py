@@ -80,7 +80,7 @@ sys.exit(%d)
                     f.writeframes(b'\0\1'*4800)
             def wire(url,data,headers,**kwargs):
                 self.assertNotIn(origin,url+str(data))
-                if url.endswith('testVoice'):
+                if url.endswith('testVoice/with-timestamps'):
                     self.assertEqual(headers['xi-api-key'],origin+'TTS')
                     return {},b'audio'
                 self.assertTrue(url.endswith('/mcp-creative'))
@@ -234,15 +234,16 @@ sys.exit(%d)
                 self.assertTrue(all(call.args[0][-1]=='T137' for call in vm.call_args_list[1:]))
 
     def test_confirmed_failure_and_pending_deadline(self):
-        clock=[0]
-        def nap(duration): clock[0]+=duration
-        answers=['{"taskId":"A01"}','{"state":"pending"}','{"taskId":"A02"}','{"state":"pending"}',
-                 '{"taskId":"A03"}','{"state":"failed"}']
-        with patch.object(p,'_vidmuse',side_effect=answers) as vm,patch.object(p.time,'monotonic',side_effect=lambda:clock[0]),patch.object(p.time,'sleep',side_effect=nap):
-            result=p.submit_poll_retry_or_fallback(lambda n:p.cloud({'line':'测试'},{'videoModel':'sim','cloudTimeout':1},self.movie,None,120),lambda e:'card')
-            self.assertEqual(result,'card')
-            self.assertEqual([call.args[0][1] for call in vm.call_args_list],['run','result']*3)
-            self.assertEqual(clock,[2])
+        for state,count,kind,elapsed in [('pending',1,p.DeliveryError,1),('failed',3,p._GenerationFailed,0)]:
+            with self.subTest(state=state):
+                clock=[0]
+                def nap(duration): clock[0]+=duration
+                answers=[s for n in range(1,4) for s in (json.dumps({'taskId':'A0'+str(n)}),json.dumps({'state':state}))]
+                with patch.object(p,'_vidmuse',side_effect=answers) as vm,patch.object(p.time,'monotonic',side_effect=lambda:clock[0]),patch.object(p.time,'sleep',side_effect=nap):
+                    result=p.submit_poll_retry_or_fallback(lambda n:p.cloud({'line':'测试'},{'videoModel':'sim','cloudTimeout':1},self.movie,None,120),lambda e:e)
+                self.assertIsInstance(result,kind)
+                self.assertEqual([call.args[0][1] for call in vm.call_args_list],['run','result']*count)
+                self.assertEqual(clock,[elapsed])
 
     def test_avatar_accepted(self):
         host=self.root/'host.jpg'

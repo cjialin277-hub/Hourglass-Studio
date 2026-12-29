@@ -71,7 +71,8 @@ def run(source, root, repeats):
     times = []
     for i in range(repeats):
         start = time.monotonic()
-        row = redo()
+        requested=['full_stage','top_bottom'][i%2]
+        row = redo(layoutMode=requested)
         elapsed = time.monotonic()-start
         times.append(elapsed)
         assert row == pipeline.get(root,key)
@@ -79,6 +80,8 @@ def run(source, root, repeats):
         current = snapshot(row)
         plan, tracks, audio, film = current
         assert plan['shots'][:4]==original[0]['shots'][:4]
+        assert plan['shots'][4]['layoutMode']==requested
+        assert plan['shots'][4]['board']==original[0]['shots'][4]['board']
         assert all((s['line'],s['frames'],s['start'])==(old['line'],old['frames'],old['start'])
                    for s, old in zip(plan['shots'],original[0]['shots']))
         assert plan['world']==original[0]['world'] and plan['voice']==original[0]['voice']
@@ -130,7 +133,7 @@ if __name__=='__main__':
     resources, src = map(lambda x:Path(x).resolve(),sys.argv[1:3])
     assert 'hourglass studio' not in str(src).casefold()
     sys.path.insert(0,str(resources))
-    scratch=Path(__file__).resolve().parents[2]/'recheck140/editor'
+    scratch=Path(__file__).resolve().parents[2]/'recheck145/editor'
     scratch.mkdir(exist_ok=True,parents=True)
     with tempfile.TemporaryDirectory(dir=scratch) as folder:
         folder=Path(folder)

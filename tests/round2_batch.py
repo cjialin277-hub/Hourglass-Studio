@@ -3,7 +3,7 @@ from pathlib import Path
 import json,sys,plistlib,hashlib,subprocess as sp,sqlite3
 app,results,out=[Path(x).resolve() for x in sys.argv[1:]]
 assert 'Applications' not in app.parts and 'hourglass studio' not in str((results,out)).lower()
-assert plistlib.loads((app/'Contents/Info.plist').read_bytes())['CFBundleIdentifier']=='studio.oryn.channel.preview.b140'
+assert plistlib.loads((app/'Contents/Info.plist').read_bytes())['CFBundleIdentifier']=='studio.oryn.channel.preview.b145'
 out.mkdir(parents=True)
 home=out/'home'
 home.mkdir()

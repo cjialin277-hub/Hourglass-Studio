@@ -49,7 +49,7 @@ class _Origin(socketserver.BaseRequestHandler):
                     body += block
                 env.received.append((headers,body))
                 path = headers.split(b' ')[1]
-                if path in (b'/redirect', b'/internal'):
+                if path in (b'/redirect', b'/internal', b'/redirect/chat/completions', b'/redirect/models'):
                     destination = b'https://feed.test/rss' if path == b'/redirect' else b'https://192.168.0.1/'
                     tls.sendall(b'HTTP/1.1 302 Found\r\nLocation: '+destination+b'\r\nContent-Length: 0\r\n\r\n')
                 else:

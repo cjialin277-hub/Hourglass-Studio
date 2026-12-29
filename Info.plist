@@ -11,7 +11,7 @@
 	<key>CFBundleIconFile</key>
 	<string>Mark.icns</string>
 	<key>CFBundleIdentifier</key>
-	<string>studio.oryn.channel.preview.b140</string>
+	<string>studio.oryn.channel.preview.b145</string>
 	<key>CFBundleLocalizations</key>
 	<array>
 		<string>zh-Hans</string>
@@ -21,9 +21,9 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>2.1.0</string>
+	<string>2.2.0</string>
 	<key>CFBundleVersion</key>
-	<string>140</string>
+	<string>145</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>14.0</string>
 	<key>NSDesktopFolderUsageDescription</key>
@@ -36,7 +36,9 @@
 	<string>Oryn · 频道工作台</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>用户选择离线转写时，在本机对齐参考片的语音和镜头。设备不支持时跳过。</string>
 	<key>OrynCandidateRevision</key>
-	<string>Evolution-140</string>
+	<string>Evolution-145</string>
 </dict>
 </plist>

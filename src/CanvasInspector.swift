@@ -2,6 +2,7 @@ import SwiftUI
 
 struct CanvasInspector:View {
     @ObservedObject var model:CanvasModel
+    @ObservedObject var store:RecipeStore
     let row:CanvasNode
     private func string(_ key:String,_ fallback:String="")->Binding<String>{
         Binding(get:{
@@ -54,7 +55,7 @@ struct CanvasInspector:View {
             if row.kind == .video {video}
             aspect
             area("画面提示词","prompt","镜头运动、主体与场景",3)
-            TextField("VidMuse 模型 ID · 留空沿用配方",text:string("model"))
+            VidMuseSelection(model:string("model"),video:row.kind == .video,canvas:true)
             HStack{
                 Text("分辨率")
                 TextField("分辨率",text:string("resolution",row.kind == .video ? "720p":"default"))
@@ -63,10 +64,11 @@ struct CanvasInspector:View {
         }
     }
     private var priorVoice:Bool {row.text("tts")=="eleven" || row.text("tts")=="elevenlabs"}
-    private var stage:some View {
+    private var speech:some View {
         VStack(alignment:.leading,spacing:9){
-            aspect
-            area("配音台词","line","可连接上游分镜")
+            if row.kind == .stage || model.incoming(row.id,.script).isEmpty {
+                area("配音台词","line","填写口播台词或连接分镜脚本")
+            }else{Text("台词随上游分镜脚本。").font(.caption).foregroundStyle(muted)}
             let chosen=Binding<String>(get:{priorVoice ? "eleven":"local"},set:{choice in
                 model.set("tts",choice,id:row.id)
                 let defaults=model.channel?.recipes.draft
@@ -75,13 +77,68 @@ struct CanvasInspector:View {
             })
             Picker("配音",selection:chosen){Text("系统音色").tag("local");Text("ElevenLabs").tag("eleven")}
                 .pickerStyle(.segmented)
-            TextField(priorVoice ? "ElevenLabs 声线 ID":"系统音色名",text:string("voice"))
-            if priorVoice {Text("云端配音可能计费。").font(.caption).foregroundStyle(muted)}
-            else {Stepper("语速   \(Int(row.number("rate",210)))",value:integer("rate",210),in:80...360)}
+            if priorVoice {
+                ElevenSelection(voice:string("voice"),model:string("voiceModel"),inherited:model.channel?.recipes.draft.elevenModel ?? Direct.defaultElevenModel)
+                Text("云端配音可能计费。").font(.caption).foregroundStyle(muted)
+            } else {
+                TextField("系统音色名",text:string("voice"))
+                Stepper("语速   \(Int(row.number("rate",210)))",value:integer("rate",210),in:80...360)
+            }
+        }
+    }
+    private var avatar:some View {
+        VStack(alignment:.leading,spacing:9){
+            aspect
+            let linked = !model.incoming(row.id,.image).isEmpty
+            let fallback=model.channel?.recipes.draft.presenter ?? ""
+            Label(linked ? "使用上游参考图":fallback.isEmpty ? "请连接参考图或选择频道主持人":"使用频道主持人",
+                  systemImage:"person.crop.square").font(.caption).foregroundStyle(muted)
+            AvatarSelection(model:string("avatarModel"),inherited:model.channel?.recipes.draft.avatarModel ?? Presenter.defaultModel)
+            area("表演与机位","prompt","默认正面自然口播，可补充动作")
+            if model.incoming(row.id,.audio).isEmpty {
+                speech
+            }else{
+                Label("复用上游配音，无需再次合成。",systemImage:"waveform").font(.caption).foregroundStyle(muted)
+            }
+            Text("运行时将形象、语音和表演提示发送至 ElevenLabs，可能计费。").font(.caption).foregroundStyle(muted)
+        }
+    }
+    private func choice(_ label:String,_ key:String,_ keys:[String],_ names:[String:String])->some View {
+        let selected=string(key)
+        let valid=Binding<String>(get:{keys.contains(selected.wrappedValue) ? selected.wrappedValue:""},
+                                  set:{selected.wrappedValue=$0})
+        return Picker(label,selection:valid){
+            Text("自动").tag("")
+            ForEach(keys,id:\.self){key in Text(names[key] ?? key).tag(key)}
+        }
+    }
+    @ViewBuilder private var stageDesign:some View {
+        if let layouts=model.stageLayouts(row,store:store) {
+            if layouts.count>1 {
+                choice("版式","layoutMode",layouts,ChannelModel.layoutNames)
+            } else if let key=layouts.first {
+                LabeledContent("版式",value:ChannelModel.layoutNames[key] ?? key)
+            }
+            let keys=model.stageComponents(row)
+            if !keys.isEmpty {
+                choice("图解","component",keys,["concept_focus":"主体聚焦","layered_cutaway":"分层剖面",
+                                            "flow_journey":"流向路径","timeline_steps":"步骤时间轴","dual_compare":"双项对照"])
+                if keys.count==2 {
+                    Text("台词用中文逗号分出两个短句，可选流程、步骤与对照。").font(.caption).foregroundStyle(muted)
+                }
+            }
+        } else if row.text("code").isEmpty {
             Picker("信息板",selection:integer("board",0)){
                 Text("01").tag(0);Text("02").tag(1);Text("03").tag(2)
             }.pickerStyle(.segmented)
-            area("StageKit 2.2 · 可选","code","留空使用信息板",3)
+        }
+    }
+    private var stage:some View {
+        VStack(alignment:.leading,spacing:9){
+            aspect
+            speech
+            stageDesign
+            area("StageKit 3.0 · 可选","code","留空使用本机图解",3)
         }
     }
     private var sequence:some View {
@@ -113,6 +170,7 @@ struct CanvasInspector:View {
             area("对白 / 旁白","line","台词沿连线传入下游",3)
         case .video,.image:cloud
         case .stage:stage
+        case .avatar:avatar
         case .sequence:sequence
         }
     }
@@ -133,7 +191,7 @@ struct CanvasInspector:View {
     private func choices(_ port:CanvasPort)->some View {
         let edges=model.incoming(row.id,port)
         let sources=model.nodes.filter{n in
-            n.id != row.id && n.kind.outputs.contains(port) && !edges.contains(where:{$0.from==n.id})
+            n.id != row.id && row.kind.accepts(n.kind,port) && !edges.contains(where:{$0.from==n.id})
         }
         let title=port == .image && row.text("mode")=="first_last_frame" ? "图像 · 先首帧后尾帧":port.label+"输入"
         return VStack(alignment:.leading,spacing:5){
@@ -144,7 +202,7 @@ struct CanvasInspector:View {
                     ForEach(sources){source in
                         Button(source.name){model.connect(source.id,row.id,port)}
                     }
-                }label:{Label("连入",systemImage:"plus")}.fixedSize().controlSize(.small).disabled(sources.isEmpty)
+                }label:{Label("连入",systemImage:"plus")}.fixedSize().controlSize(.small).disabled(sources.isEmpty || edges.count>=row.kind.capacity(port))
             }
             ForEach(edges.indices,id:\.self){i in input(edges[i],i,edges.count)}
         }
@@ -160,9 +218,15 @@ struct CanvasInspector:View {
             if row.state=="ready" && row.kind != .script {
                 HStack{
                     Button {model.preview(row)} label:{Label("预览",systemImage:"play.fill")}
-                    if row.kind == .stage {Button("试听"){model.preview(row,audio:true)}}
+                    if row.kind.outputs.contains(.audio) {Button("试听"){model.preview(row,audio:true)}}
                     if row.kind == .sequence {Button("去审片"){model.review()}}
                 }
+            }
+            if row.kind == .stage && row.state=="ready",let channel=model.channel {
+                let style=(row.data["renderedLook"] as? JSON)?["styleId"] as? String
+                let source:JSON=["boardId":model.boardId,"nodeId":row.id,"channelId":channel.recipes.channelId]
+                ExemplarButton(fields:source,preferred:style ?? model.overridePack)
+                    .disabled(model.busy || model.dirty || model.saving || row.data["substituted"] as? Bool==true)
             }
             if ![.character,.script].contains(row.kind) {
                 Button {model.run(row.id)} label:{Text(runName).frame(maxWidth:.infinity)}

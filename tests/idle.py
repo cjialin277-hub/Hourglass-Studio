@@ -27,6 +27,6 @@ with (out/'idle-error.log').open('w') as err:
         result=dict(interval=elapsed,selfSeconds=cpu,appPercent=percent,childSeconds=max(0,after-before),aggregatePercent=percent+max(0,after-before)*100/59.4)
         (out/'idle.json').write_text(json.dumps(result,indent=2))
         print(result)
-        assert elapsed>=60 and result['aggregatePercent']<1
+        assert elapsed>=60 and result['aggregatePercent']<.5
     finally:
         if p.poll() is None:p.terminate()

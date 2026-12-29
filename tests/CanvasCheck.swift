@@ -47,6 +47,19 @@ import AppKit
         canvas.disconnect(first)
         canvas.flush();wait()
         precondition(canvas.edges.count==5 && !canvas.busy)
-        print("PASS native canvas controller and offline worker: all six node kinds, pending edits persisted, cycle and duplicate rejection, audio order, layout, multi-board switch, reopen and disconnect")
+        canvas.add(.avatar);let host=canvas.selected
+        let node=canvas.current!
+        precondition(CanvasKind.allCases.count==7 && node.kind.inputs.count==3)
+        precondition(Set(node.kind.inputs.map{node.port($0,out:false).y}).count==3)
+        precondition(canvas.connect(script,host,.script) && canvas.connect(actor,host,.image))
+        precondition(canvas.connect(a,host,.audio) && !canvas.connect(b,host,.audio))
+        precondition(!canvas.connect(image,host,.image) && canvas.connect(host,output,.video) && canvas.connect(host,output,.audio))
+        canvas.add(.avatar);let second=canvas.selected
+        precondition(!canvas.connect(host,second,.audio))
+        canvas.remove()
+        canvas.flush();wait()
+        canvas.open(bid);wait()
+        precondition(canvas.nodes.count==8 && canvas.incoming(host).count==3 && !canvas.dirty)
+        print("PASS native canvas controller and offline worker: all seven node kinds, separate avatar inputs, typed audio source, pending edits persisted, cycle and duplicate rejection, audio order, layout, multi-board switch, reopen and disconnect")
     }
 }

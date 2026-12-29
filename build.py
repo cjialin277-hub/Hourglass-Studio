@@ -3,7 +3,7 @@ from pathlib import Path
 src=Path(__file__).resolve().parent
 os.chdir(src)
 stage=int(sys.argv[1])
-if stage!=140:raise ValueError("此副本只允许构建 140 候选版")
+if stage!=145:raise ValueError("此副本只允许构建 145 候选版")
 dest=Path(sys.argv[2]).resolve()
 if 'applications' in dest.as_posix().lower().split('/') or 'hourglass studio' in dest.as_posix().lower().split('/'):
     raise ValueError("只允许在独立目录构建候选版")
@@ -11,10 +11,10 @@ dest.mkdir(exist_ok=True,parents=True)
 staging=dest/('.pack-'+uuid.uuid4().hex[:8])
 c=staging/'Oryn.app/Contents';h=c/'Helpers';r=c/'Resources';m=c/'MacOS'
 for folder in (h,r,m):folder.mkdir(exist_ok=True,parents=True)
-cache=src.parent/'recheck140/build'
+cache=src.parent/'recheck145/build'
 cache.mkdir(parents=True,exist_ok=True)
 info=plistlib.loads(Path('Info.plist').read_bytes())
-info.update(CFBundleIdentifier='studio.oryn.channel.preview.b'+str(stage),CFBundleShortVersionString='2.1.0',CFBundleVersion=str(stage),
+info.update(CFBundleIdentifier='studio.oryn.channel.preview.b'+str(stage),CFBundleShortVersionString='2.2.0',CFBundleVersion=str(stage),
             OrynCandidateRevision='Evolution-'+str(stage),NSHumanReadableCopyright='Oryn · 频道工作台',
             NSDocumentsFolderUsageDescription='在你选择的工作区保存视频和剪辑素材。',NSDesktopFolderUsageDescription='读取你选择的本地素材。')
 info.pop('OrynLocalRevision',None)
@@ -30,14 +30,15 @@ def build(files,output,options=()):
         sign(old)
     shutil.copy2(old,output)
 build([Path('src/StageWebKitHelper.swift')],h/'oryn-stage-webkit',['-D','ORYN_STAGE_WEBKIT'])
-build(sorted(f for f in Path('src').glob('*.swift') if f.stem!='StageWebKitHelper'),m/'Oryn')
-for f in [*Path('executor').glob('*.py'),Path('executor/tikhub_catalog.json')]:shutil.copy2(f,r)
+build([Path('src/MediaProbeHelper.swift')],h/'oryn-media-probe',['-D','ORYN_MEDIA_PROBE'])
+build(sorted(f for f in Path('src').glob('*.swift') if f.stem not in ('StageWebKitHelper','MediaProbeHelper')),m/'Oryn')
+for f in [*Path('executor').glob('*.py'),Path('executor/tikhub_catalog.json'),Path('executor/vidmuse_presets.json')]:shutil.copy2(f,r)
 shutil.copytree('executor/looks',r/'looks')
 shutil.copy2('vendor/Mark.icns',r)
 shutil.copy2('vendor/vidmuse-arm64',h)
 def sha(path):return hashlib.sha256(path.read_bytes()).hexdigest()
 tools={}
-notices=["Oryn 2.1.0 Build 140 · FFmpeg tools\nProject and source releases: https://ffmpeg.org/download.html\nGNU GPL v2 or later: https://www.gnu.org/licenses/old-licenses/gpl-2.0.html\nFull tool build options and fingerprints: MediaTools.json\n"]
+notices=["Oryn 2.2.0 Build 145 · FFmpeg tools\nProject and source releases: https://ffmpeg.org/download.html\nGNU GPL v2 or later: https://www.gnu.org/licenses/old-licenses/gpl-2.0.html\nFull tool build options and fingerprints: MediaTools.json\n"]
 for name in ['ffmpeg','ffprobe']:
     origin=shutil.which(name)
     if not origin:raise RuntimeError("缺少 "+name)

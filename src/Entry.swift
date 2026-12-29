@@ -31,7 +31,7 @@ enum Package {
     static let home:URL = {
         if let root=env["ORYN_WORKSPACE"]{return normalized(root.hasPrefix("/") ? root:"/")}
         if let path=selectedPath,validMigrated(path){return normalized(path)}
-        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Oryn 2.1 Preview")
+        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Oryn 2.2.0 Preview 145")
     }()
     static func validMigrated(_ raw:String)->Bool{
         let u=normalized(raw)

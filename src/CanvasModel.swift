@@ -15,23 +15,32 @@ enum CanvasPort:String,CaseIterable {
     }
 }
 enum CanvasKind:String,CaseIterable {
-    case character,script="script_shot",image="vidmuse_image",video="vidmuse_video",stage="local_stage",sequence="sequence_out"
+    case character,script="script_shot",image="vidmuse_image",video="vidmuse_video",stage="local_stage",avatar,sequence="sequence_out"
     var name:String {
         switch self {case .character:return "角色参考";case .script:return "分镜脚本";case .image:return "生图"
-        case .video:return "视频";case .stage:return "配音与白棚";case .sequence:return "成片合成"}
+        case .video:return "视频";case .stage:return "配音与白棚";case .avatar:return "数字人";case .sequence:return "成片合成"}
     }
     var icon:String {
         switch self {case .character:return "person.crop.square";case .script:return "text.alignleft"
         case .image:return "photo";case .video:return "video";case .stage:return "waveform"
-        case .sequence:return "film.stack"}
+        case .avatar:return "person.wave.2";case .sequence:return "film.stack"}
     }
     var inputs:[CanvasPort] {
         switch self {case .character:return [.image];case .script:return [];case .image,.video:return [.image,.script]
-        case .stage:return [.script];case .sequence:return [.video,.audio]}
+        case .stage:return [.script];case .avatar:return [.image,.script,.audio];case .sequence:return [.video,.audio]}
     }
     var outputs:[CanvasPort] {
         switch self {case .character,.image:return [.image];case .script:return [.script];case .video:return [.video]
-        case .stage:return [.video,.audio];case .sequence:return []}
+        case .stage,.avatar:return [.video,.audio];case .sequence:return []}
+    }
+    func accepts(_ source:CanvasKind,_ port:CanvasPort)->Bool {
+        inputs.contains(port) && source.outputs.contains(port) &&
+          (self != .avatar || port != .audio || source == .stage)
+    }
+    func capacity(_ port:CanvasPort)->Int {
+        if self == .sequence {return 240}
+        if port == .image && (self == .image || self == .video){return 4}
+        return 1
     }
     var tint:Color {(outputs.first?.tint) ?? accent}
 }
@@ -58,7 +67,7 @@ struct CanvasNode:Identifiable {
     var title:String {
         switch kind {
         case .character:return text("anchor")
-        case .script,.stage:return text("line").isEmpty ? text("prompt"):text("line")
+        case .script,.stage,.avatar:return text("line").isEmpty ? text("prompt"):text("line")
         default:return text("prompt")
         }
     }
@@ -67,13 +76,15 @@ struct CanvasNode:Identifiable {
     var center:CGPoint {CGPoint(x:origin.x+Self.width/2,y:origin.y+Self.height/2)}
     func port(_ p:CanvasPort,out:Bool)->CGPoint {
         let ports=out ? kind.outputs:kind.inputs
-        let offset=ports.count>1 ? (ports.first==p ? -22.0:22.0):0.0
+        let offset=(CGFloat(ports.firstIndex(of:p) ?? 0)-CGFloat(ports.count-1)/2)*44
         return CGPoint(x:origin.x+(out ? Self.width:0),y:center.y+offset)
     }
 }
 
 final class CanvasModel:ObservableObject {
     @Published private(set) var boards=[JSON]()
+    @Published private(set) var availablePacks=[JSON]()
+    @Published var overridePack=""
     @Published private(set) var boardId=""
     @Published private(set) var name=""
     @Published private(set) var nodes=[CanvasNode]()
@@ -128,6 +139,7 @@ final class CanvasModel:ObservableObject {
         guard let key=value["id"] as? String,!key.isEmpty,let (rows,links)=decode(value) else{
             note="画布数据无法读取，原文件已保留。";return false
         }
+        if boardId != key {overridePack=""}
         board=value;boardId=key;name=value["name"] as? String ?? ""
         nodes=rows;edges=links
         zoom=(value["zoom"] as? NSNumber)?.doubleValue ?? 1
@@ -185,8 +197,40 @@ final class CanvasModel:ObservableObject {
         socket=nil;pointer=nil
         flush()
     }
+    func reloadPacks() {
+        Portal.submit(["op":"styleClone","action":"list"]){[weak self] answer in
+            guard let self,let rows=answer["value"] as? [JSON] else{return}
+            self.availablePacks=rows.filter{$0["schemaVersion"] as? Int==2}
+        }
+    }
+    // Options describe the next run, including a temporary pack. An existing
+    // take keeps its renderedLook when the user merely switches the picker.
+    func stageLayouts(_ node:CanvasNode,store:RecipeStore)->[String]? {
+        let id=overridePack.isEmpty ? store.styleId:overridePack
+        let pack=availablePacks.first{$0["id"] as? String==id} ??
+            (overridePack.isEmpty ? store.customTheme:nil)
+        guard pack?["schemaVersion"] as? Int==2 else{return overridePack.isEmpty ? nil:[]}
+        let portrait=node.text("aspect")=="9:16"
+        let layout=pack?["layout"] as? JSON
+        let names=layout?[portrait ? "allowed9x16":"allowed16x9"] as? [String] ?? []
+        return names.filter{ChannelModel.layoutNames[$0] != nil && $0 != "media_overlay" && !(portrait && $0=="split_left")}
+    }
+    func stageComponents(_ node:CanvasNode)->[String] {
+        guard node.text("code").isEmpty else{return []}
+        var line=node.text("line").clean
+        if line.isEmpty,let source=incoming(node.id,.script).first?.from {
+            line=nodes.first{$0.id==source}?.text("line") ?? ""
+        }
+        let parts=Set(line.components(separatedBy:CharacterSet(charactersIn:"。，：；、！？"))
+            .map{$0.clean}.filter{(2...10).contains($0.count)})
+        var items=["concept_focus","layered_cutaway"]
+        if parts.count>=2 {items+=["flow_journey","timeline_steps"]}
+        if parts.count==2 {items.append("dual_compare")}
+        return items
+    }
     func attach(_ m:ChannelModel,boardId requested:String=""){
         channel=m
+        reloadPacks()
         guard !busy else{return}
         if !requested.isEmpty && boardId != requested {open(requested);return}
         guard boardId.isEmpty else{return}
@@ -261,10 +305,20 @@ final class CanvasModel:ObservableObject {
         cancelling=true;note="正在取消当前画布的生成任务…"
         Portal.stopCanvas(boardId:boardId)
     }
+    func renderRecipe(_ store:RecipeStore)->JSON? {
+        var recipe=store.recipe
+        guard !overridePack.isEmpty else{return recipe}
+        guard let pack=store.readStyle(overridePack),pack["schemaVersion"] as? Int==2 else{
+            note="找不到所选创作包，请重新选择。";reloadPacks();return nil
+        }
+        recipe["styleId"]=overridePack;recipe["world"]=pack["baseWorld"];recipe["customTheme"]=pack
+        return recipe
+    }
     func run(_ nodeId:String?=nil){
         guard !busy,let m=channel else{return}
+        if m.recipes.importingPresenter {note="主持人照片正在处理，请稍后运行。";return}
         if let nodeId {pick(nodeId)}
-        let selectedRecipe=m.recipes.recipe
+        guard let selectedRecipe=renderRecipe(m.recipes) else{return}
         let localVoice=m.sampleVoice
         serialize{[weak self] in
             self?.startSaved(nodeId,recipe:selectedRecipe,localVoice:localVoice)
@@ -277,21 +331,35 @@ final class CanvasModel:ObservableObject {
         if nodeId != nil && target==nil {busy=false;note="未找到选中的节点。";return}
         var recipe=snapshot
         let relevant=target.map{[$0]} ?? nodes.filter{$0.state=="idle" && $0.kind != .sequence}
-        let paid=relevant.contains{row in
-            (row.kind == .stage && ["eleven","elevenlabs"].contains(row.text("tts"))) ||
-            (row.kind == .sequence && recipe["tts"] as? String=="eleven" && row.text("mode")=="voice")
-        }
-        if paid {
-            do {
-                var check=recipe;check["tts"]="eleven"
-                recipe["_elevenKey"]=try Direct.prepared(check,includeWriting:false,includeMotion:false,voice:true)["_elevenKey"]
-            }catch{busy=false;note=error.localizedDescription;return}
-        }
+        do {recipe=try Self.withCredentials(relevant,edges:edges,recipe:recipe)}
+        catch {busy=false;note=error.localizedDescription;return}
         if !localVoice.isEmpty {recipe["localVoice"]=localVoice}
         if recipe["tts"] as? String=="local" && !localVoice.isEmpty {recipe["voice"]=localVoice}
         if let target {
             request("run",["nodeId":target.id,"force":target.state=="ready","recipe":recipe])
         }else{request("runAll",["recipe":recipe])}
+    }
+    static func withCredentials(_ rows:[CanvasNode],edges:[CanvasEdge],recipe:JSON)throws->JSON {
+        func wired(_ row:CanvasNode,_ p:CanvasPort)->Bool {edges.contains{$0.to==row.id && $0.port==p}}
+        let avatars=rows.filter{$0.kind == .avatar}
+        let needsAvatar = !avatars.isEmpty
+        let needsVoice=rows.contains {row in
+            if row.kind == .sequence {return row.text("mode")=="voice" && recipe["tts"] as? String=="eleven"}
+            return (row.kind == .stage || (row.kind == .avatar && !wired(row,.audio))) &&
+                ["eleven","elevenlabs"].contains(row.text("tts"))
+        }
+        guard needsVoice || needsAvatar else{return recipe}
+        let linked=avatars.allSatisfy{wired($0,.image)}
+        if !linked && (recipe["presenter"] as? String ?? "").clean.isEmpty {
+            throw Direct.Failure(info:"请连接角色参考图或在频道配方选择主持人照片。")
+        }
+        // A node may use a different voice provider from the channel.
+        var request=recipe
+        if needsVoice {request["tts"]="eleven"}
+        var prepared=try Direct.prepared(request,includeWriting:false,includeMotion:false,voice:needsVoice,
+                                         avatar:needsAvatar,interactive:true,hasAvatarImage:linked)
+        prepared["tts"]=recipe["tts"]
+        return prepared
     }
     func importAsset(){
         guard let row=current,[.character,.script].contains(row.kind),!busy else{return}
@@ -384,7 +452,7 @@ final class CanvasModel:ObservableObject {
             data["duration"]=5;data["mode"]="text_to_video";data["referenceFormat"]="image_urls";data["resolution"]="720p"
         case .image:data["resolution"]="default"
         case .script:data["shot"]="\(idx)";data["duration"]=5
-        case .stage:
+        case .stage,.avatar:
             let settings=channel?.recipes.draft
             data["tts"]=settings?.tts ?? "local"
             let saved=settings?.voice ?? "Tingting"
@@ -405,6 +473,8 @@ final class CanvasModel:ObservableObject {
     }
     func set(_ key:String,_ value:Any,id:String) {
         guard !busy,let i=nodes.firstIndex(where:{$0.id==id}) else{return}
+        if let text=value as? String,nodes[i].text(key)==text {return}
+        if let number=value as? Int,nodes[i].data[key] as? Int==number {return}
         nodes[i].data[key]=value
         changed()
     }
@@ -424,8 +494,8 @@ final class CanvasModel:ObservableObject {
     @discardableResult func connect(_ from:String,_ to:String,_ port:CanvasPort)->Bool {
         guard !busy,let src=nodes.first(where:{$0.id==from}),let dst=nodes.first(where:{$0.id==to}) else{return false}
         socket=nil;pointer=nil
-        guard src.kind.outputs.contains(port),dst.kind.inputs.contains(port) else{
-            note="请选择相同颜色的输入端口。";return false
+        guard dst.kind.accepts(src.kind,port) else{
+            note=dst.kind == .avatar && port == .audio ? "请连接配音与白棚的配音输出。":"请选择相同颜色的输入端口。";return false
         }
         let link=CanvasEdge(from:from,to:to,port:port)
         if edges.contains(link){note="这两个端口已经连接。";return false}
@@ -435,7 +505,7 @@ final class CanvasModel:ObservableObject {
             if visited.insert(item).inserted{stack+=edges.filter{$0.from==item}.map(\.to)}
         }
         let n=incoming(to,port).count
-        let limit=port == .image && dst.kind != .character ? 4:[.video,.audio].contains(port) ? 240:1
+        let limit=dst.kind.capacity(port)
         guard n<limit else {note="此输入已满，请先移除原有连线。";return false}
         edges.append(link);pick(to);note="";changed()
         return true

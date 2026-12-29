@@ -15,8 +15,11 @@ struct RecipeSettings: Codable, Equatable {
     var tts = "local"
     var voice = "Tingting"
     var elevenVoice = ""
+    var elevenModel:String?
+    var customApiBase:String?
     var rate = 210
     var presenter = ""
+    var avatarModel:String?
     var engine = "local"
     var service:String?
     var model = ""
@@ -43,7 +46,9 @@ final class RecipeStore: ObservableObject {
     private var unlocked = false
     private var channelSwitch = false
 
+    @Published private(set) var importingPresenter=false
     @Published private(set) var persisted = false
+    var settingsFocus="direct"
     @Published var channel = "科技口播"
     @Published var draft = RecipeSettings()
     @Published private(set) var customTheme:JSON?
@@ -96,19 +101,23 @@ final class RecipeStore: ObservableObject {
     }
     // Only the selected visual settings travel with a job. Reference media and
     // thumbnails live exclusively in the workspace's local Styles directory.
-    private func readStyle(_ id:String) -> JSON? {
+    func readStyle(_ id:String) -> JSON? {
         guard id.range(of:"^style_[a-zA-Z0-9_-]{1,80}\\z",options:.regularExpression) != nil else{return nil}
         let file=root.appendingPathComponent("Styles/"+id+".json")
         guard WorkspacePath.resolved(file).path==file.path,
-              let size=try? file.resourceValues(forKeys:[.fileSizeKey]).fileSize,size<=256*1024,
+              let size=try? file.resourceValues(forKeys:[.fileSizeKey]).fileSize,size<=512*1024,
               let data=try? ProfileBook.read(file),let raw=try? JSONSerialization.jsonObject(with:data) as? JSON,
               raw["id"] as? String==id,Self.worlds.contains(raw["baseWorld"] as? String ?? ""),
               let palette=raw["palette"] as? [String:String],
               ["base","ink","surfaceDark","accent","aux","warn","mint"].allSatisfy({
                   palette[$0]?.range(of:"^#[A-Fa-f0-9]{6}\\z",options:.regularExpression) != nil
               }) else{return nil}
-        let keys=["id","name","baseWorld","palette","motion","typography","videoPromptPrefix","codeSceneHint","metrics"]
+        let keys=["id","name","baseWorld","palette","motion","typography","videoPromptPrefix","codeSceneHint","metrics","schemaVersion","revision","layout","pacing","director","exemplars","analysisMeta"]
         return raw.filter{keys.contains($0.key)}
+    }
+    func refreshStyle(_ id:String) {
+        guard styleId==id else{return}
+        customTheme=readStyle(id)
     }
     func useBuiltin(_ world:String) {
         guard Self.worlds.contains(world) else{return}
@@ -147,6 +156,7 @@ final class RecipeStore: ObservableObject {
     }
 
     var validation: String? {
+        if importingPresenter{return "主持人照片正在处理，请稍候。"}
         if protectedFile {return "无法读取原配方，已保留文件。请检查工作区。"}
         if channel.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty {return "请输入频道名称。"}
         if let issue=templateProblem{return issue}
@@ -154,13 +164,20 @@ final class RecipeStore: ObservableObject {
             return "原画风文件缺失或损坏。请重新选择画风。"
         }
         if draft.engine=="api" || draft.motionEngine=="api" {
-            if draft.service==nil || Direct.address(draft.service)==nil{return "请在设置中选择可用服务。"}
+            if draft.service==nil || Direct.address(draft.service,custom:draft.customApiBase)==nil{
+                return draft.service=="Custom" ? "请在设置中检查自定义 HTTPS 服务地址。":"请在设置中选择可用服务。"
+            }
             if draft.engine=="api" && draft.model.clean.isEmpty{return "请填写写稿模型 ID。"}
             if draft.motionEngine=="api" && draft.motionModel.clean.isEmpty{return "请填写动效模型 ID。"}
         }
         if !["16:9","9:16"].contains(draft.aspect ?? "16:9"){return "请选择横屏或竖屏。"}
-        if draft.tts == "eleven" && draft.elevenVoice.range(of:"^[A-Za-z0-9_-]{1,128}$",options:.regularExpression) == nil {
+        if let model=draft.avatarModel,!model.isEmpty,!Presenter.validModel(model){return "请填写有效的数字人模型 ID。"}
+        if draft.tts == "eleven" && draft.elevenVoice.range(of:"^[A-Za-z0-9_-]{1,128}\\z",options:.regularExpression) == nil {
             return "请填写 ElevenLabs 声线 ID。"
+        }
+        if draft.tts=="eleven",let model=draft.elevenModel,!model.isEmpty,
+           model.range(of:"^[A-Za-z0-9_.-]{1,80}\\z",options:.regularExpression)==nil{
+            return "请填写有效的配音模型 ID。"
         }
         return nil
     }
@@ -168,11 +185,13 @@ final class RecipeStore: ObservableObject {
     var recipe: [String:Any] {
         let voice = draft.tts == "eleven" ? draft.elevenVoice : draft.voice
         var fields: [String:Any] = [
+            "avatarModel":draft.avatarModel.flatMap{$0.isEmpty ? nil:$0} ?? Presenter.defaultModel,
+            "voiceModel":draft.elevenModel.flatMap{$0.isEmpty ? nil:$0} ?? Direct.defaultElevenModel,
             "styleId":styleId,
             "feedbackMode":draft.feedbackMode ?? "auto","topicOrder":draft.topicOrder ?? "feedback_first",
             "channelId":channelId, "copyId":selected, "copyTemplate":currentTemplate.snapshot,
             "channel":channel, "aspect":draft.aspect ?? "16:9", "world":draft.world, "voice":voice, "tts":draft.tts, "rate":draft.rate,
-            "apiBase":Direct.address(draft.service) ?? "", "presenter":draft.presenter, "engine":draft.engine, "model":draft.model,
+            "apiBase":Direct.address(draft.service,custom:draft.customApiBase) ?? "", "presenter":draft.presenter, "engine":draft.engine, "model":draft.model,
             "motionEngine":draft.motionEngine, "motionModel":draft.motionModel,
             "videoModel":draft.videoModel, "imageModel":draft.imageModel,
             "style":"频道「\(channel)」。\(outline)", "seconds":Int(seconds) ?? previous.referenceSeconds
@@ -316,11 +335,26 @@ final class RecipeStore: ObservableObject {
 
     func choosePresenter() {
         let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.jpeg]
+        guard !protectedFile,!importingPresenter else{return}
+        panel.allowedContentTypes = [.jpeg,.png,.webP]
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
         panel.prompt = "使用这张照片"
-        if panel.runModal() == .OK, let file = panel.url {draft.presenter = file.path}
+        guard panel.runModal() == .OK,let file=panel.url else{return}
+        let owner=channelId,workspace=root
+        importingPresenter=true
+        DispatchQueue.global(qos:.userInitiated).async { [weak self] in
+            let result=Result{try Presenter.persist(file,root:workspace,channel:owner)}
+            DispatchQueue.main.async { [weak self] in
+                guard let self else{return}
+                self.importingPresenter=false
+                guard self.channelId==owner else{return}
+                switch result{
+                case .success(let url):self.draft.presenter=url.path;self.warning=""
+                case .failure(let error):self.warning=error.localizedDescription
+                }
+            }
+        }
     }
 }
 
@@ -345,6 +379,17 @@ private final class RecipeDialogs:ObservableObject {
 struct RecipePanel: View {
     @ObservedObject var store: RecipeStore
     var onVoiceChange:()->Void = {}
+    var configure:(String)->Void = {_ in}
+    var localReady=false
+    @ObservedObject private var cloud=ElevenConnection.shared
+    private var voiceBadge:String{
+        if store.draft.tts=="local" {return localReady ? "系统语音就绪":"检查系统语音"}
+        if cloud.linked {return "ElevenLabs MCP 已授权"}
+        return Direct.hasElevenCredential() ? "密钥已保存":"未配密钥"
+    }
+    private func shortcut(_ text:String,_ target:String)->some View {
+        Button(text){configure(target)}.buttonStyle(.plain).font(.caption).foregroundStyle(recipeIndigo).fixedSize()
+    }
 
     @StateObject private var dialogs=RecipeDialogs()
     private let names = ["苹果白棚","编辑纸本","电影片场","深蓝影院"]
@@ -408,7 +453,7 @@ struct RecipePanel: View {
             HStack(spacing:9) {
                 Picker("切换母版",selection:Binding(get:{store.selected},set:{store.requestSwitch($0)})) {
                     ForEach(store.templates) { master in Text(master.name).tag(master.id) }
-                }.labelsHidden().accessibilityLabel("切换母版")
+                }.labelsHidden().frame(maxWidth:180,alignment:.leading).accessibilityLabel("切换母版")
                 Spacer()
                 Text("参考时长").font(.caption).foregroundStyle(recipeMuted)
                 TextField("秒数",text:$store.seconds).modifier(RecipeInput()).frame(width:65)
@@ -433,7 +478,13 @@ struct RecipePanel: View {
     }
     private var voice: some View {
         VStack(alignment:.leading,spacing:8) {
-            section("音色与主持人","waveform")
+            HStack(spacing:6){
+                section("音色与主持人","waveform")
+                Text(voiceBadge).lineLimit(1).font(.system(size:10.5,weight:.medium))
+                    .padding(.vertical,3).padding(.horizontal,6).foregroundStyle(recipeIndigo).background(recipePaper,in:Capsule())
+                Spacer(minLength:0)
+                shortcut("配置 ElevenLabs…","eleven")
+            }.onAppear{if store.draft.tts=="eleven" {cloud.reload()}}
             HStack(spacing:8) {
                 Picker("语音来源",selection:$store.draft.tts) {
                     Text("系统语音").tag("local")
@@ -452,10 +503,16 @@ struct RecipePanel: View {
                     Stepper("\(store.draft.rate)",value:$store.draft.rate,in:80...360,step:5)
                         .monospacedDigit().fixedSize().help("系统朗读语速")
                 } else {
-                    TextField("声线 ID",text:$store.draft.elevenVoice).modifier(RecipeInput())
+                    Text("声线和模型可手动填写").font(.caption).foregroundStyle(recipeMuted)
                 }
             }
+            if store.draft.tts=="eleven" {
+                ElevenSelection(voice:$store.draft.elevenVoice,
+                    model:Binding(get:{store.draft.elevenModel ?? ""},set:{store.draft.elevenModel=$0.isEmpty ? nil:$0}))
+            }
             HStack {
+                if store.importingPresenter {ProgressView().controlSize(.small)}
+                else if !store.draft.presenter.isEmpty {PresenterPreview(path:store.draft.presenter)}
                 Button {store.choosePresenter()} label: {
                     Label(store.draft.presenter.isEmpty ? "选择主持人照片":"更换照片",systemImage:"person.crop.square")
                 }.buttonStyle(.plain).foregroundStyle(recipeIndigo)
@@ -464,16 +521,22 @@ struct RecipePanel: View {
                 } else {
                     Text(URL(fileURLWithPath:store.draft.presenter).lastPathComponent)
                         .lineLimit(1).truncationMode(.middle).font(.caption)
-                    Button {store.draft.presenter = ""} label:{Image(systemName:"xmark.circle.fill")}
+                    Button {
+                        store.draft.presenter=""
+                        if !Presenter.validModel(store.draft.avatarModel ?? "") {store.draft.avatarModel=nil}
+                    } label:{Image(systemName:"xmark.circle.fill")}
                         .buttonStyle(.plain).accessibilityLabel("移除主持人照片")
                 }
+            }.disabled(store.importingPresenter)
+            if !store.draft.presenter.isEmpty {
+                AvatarSelection(model:Binding(get:{store.draft.avatarModel ?? ""},set:{store.draft.avatarModel=$0.isEmpty ? nil:$0}))
             }
         }
     }
 
     private func engine(_ label:String, _ id:Binding<String>, _ model:Binding<String>, motion:Bool) -> some View {
         HStack(spacing:8) {
-            Text(label).font(.caption).foregroundStyle(recipeMuted)
+            Text(label).font(.caption).foregroundStyle(recipeMuted).fixedSize()
             Picker(label,selection:id) {
                 if motion {Text("跟随写稿").tag("")}
                 Text(motion ? "本地模板":"直接用原稿").tag("local")
@@ -484,13 +547,15 @@ struct RecipePanel: View {
                 Text("Gemini").tag("gemini")
                 Text("OpenCode").tag("opencode")
                 Text("MiniMax").tag("mcode")
-            }.labelsHidden().frame(width:134).accessibilityLabel(label+"引擎")
+            }.labelsHidden().frame(width:122).accessibilityLabel(label+"引擎")
             if id.wrappedValue == "local" || id.wrappedValue.isEmpty {
                 Text(id.wrappedValue.isEmpty ? "使用同一模型" : (motion ? "本机渲染":"按原文分镜朗读"))
                     .font(.caption).foregroundStyle(recipeMuted)
                 Spacer()
             } else {
-                TextField(id.wrappedValue=="api" ? "模型 ID · 在设置中存密钥":"模型 ID，留空跟随默认",text:model).modifier(RecipeInput()).accessibilityLabel(label+"模型")
+                TextField(id.wrappedValue=="api" ? "模型 ID":"模型 ID · 默认可留空",text:model)
+                    .modifier(RecipeInput()).accessibilityLabel(label+" ID")
+                TextModelChoices(model:model,engine:id.wrappedValue,service:store.draft.service)
             }
         }
     }
@@ -533,7 +598,7 @@ struct RecipePanel: View {
                         HStack {
                             section("视觉空间","cube")
                             Spacer()
-                            Button { dialogs.editingStyle=true } label:{Label("复刻画风",systemImage:"plus")}
+                            Button { dialogs.editingStyle=true } label:{Label("复刻与创作",systemImage:"plus")}
                                 .disabled(store.protectedFile)
                         }.sheet(isPresented:$dialogs.editingStyle){StyleCloneSheet(store:store)}
                         scenes
@@ -559,8 +624,8 @@ struct RecipePanel: View {
                         Picker("模式",selection:Binding(get:{store.draft.feedbackMode ?? "auto"},set:{store.draft.feedbackMode=$0})){
                             Text("关闭").tag("off")
                             Text("仅看板").tag("dashboard")
-                            Text("自动反哺选题与写稿").tag("auto")
-                        }.pickerStyle(.segmented).labelsHidden()
+                            Text("自动反哺").tag("auto")
+                        }.pickerStyle(.segmented).labelsHidden().help("自动反哺会把回流数据用于选题和写稿")
                         if (store.draft.feedbackMode ?? "auto")=="auto" {
                             Picker("取题顺序",selection:Binding(get:{store.draft.topicOrder ?? "feedback_first"},set:{store.draft.topicOrder=$0})){
                                 Text("回流热度优先").tag("feedback_first")
@@ -570,22 +635,24 @@ struct RecipePanel: View {
                     }
                     voice
                     VStack(alignment:.leading,spacing:7) {
-                        section("创作模型","sparkles")
-                        engine("写稿",$store.draft.engine,$store.draft.model,motion:false)
-                        engine("动效",$store.draft.motionEngine,$store.draft.motionModel,motion:true)
-                        HStack {
-                            TextField("视频模型 · 可选",text:$store.draft.videoModel).modifier(RecipeInput())
-                            TextField("首帧模型 · 可选",text:$store.draft.imageModel).modifier(RecipeInput())
+                        HStack{
+                            section("创作模型","sparkles")
+                            Spacer()
+                            shortcut("配置密钥与登录…","direct")
                         }
+                        engine("写稿模型",$store.draft.engine,$store.draft.model,motion:false)
+                        engine("动效模型",$store.draft.motionEngine,$store.draft.motionModel,motion:true)
+                        VidMuseSelection(model:$store.draft.videoModel,video:true)
+                        VidMuseSelection(model:$store.draft.imageModel,video:false)
                     }
                 }.padding(.vertical,4).padding(.trailing,4)
             }
         }
         .font(.system(size:13)).foregroundStyle(recipeInk).tint(recipeIndigo)
-        .padding(18).background(.white,in:RoundedRectangle(cornerRadius:16))
+        .padding(.vertical,12).padding(.horizontal,8).background(.white,in:RoundedRectangle(cornerRadius:16))
         .environment(\.colorScheme,.light)
         .onChange(of:store.draft.voice){onVoiceChange()}
-        .onChange(of:store.draft.tts){onVoiceChange()}
+        .onChange(of:store.draft.tts){if store.draft.tts=="eleven" {cloud.reload()};onVoiceChange()}
         .alert("保存当前配方的修改？",isPresented:Binding(
             get:{store.pending != nil},set:{_ in})) {
             Button("保存并切换"){store.resolveSwitch(saveEdits:true)}

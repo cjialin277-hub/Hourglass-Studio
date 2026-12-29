@@ -45,18 +45,44 @@ struct TrueCanvas:View {
             }
         }.padding(.horizontal,17).frame(height:58)
     }
+    private var packPicker:some View {
+        let name=model.availablePacks.first{$0["id"] as? String==model.overridePack}?["name"] as? String
+        return Menu {
+            Button("跟随频道"){model.overridePack=""}
+            Divider()
+            ForEach(model.availablePacks.indices,id:\.self){i in
+                let item=model.availablePacks[i]
+                let key=item["id"] as? String ?? ""
+                Button{model.overridePack=key}label:{
+                    Label((item["name"] as? String ?? "创作包")+" · "+String(key.suffix(6)),
+                          systemImage:key==model.overridePack ? "checkmark":"square.stack")
+                }
+            }
+            Divider()
+            Button("刷新创作库"){model.reloadPacks()}
+        }label:{
+            Label(model.overridePack.isEmpty ? "跟随频道":name ?? "重新选择",systemImage:"swatchpalette")
+                .lineLimit(1)
+        }.frame(maxWidth:160)
+            .help("仅用于这张画布接下来的生成。已就绪的节点保留原样，不修改频道设置。")
+    }
     private var palette:some View {
-        HStack(spacing:10){
+        HStack {
+            packPicker
+            Divider().frame(height:18)
+            ScrollView(.horizontal,showsIndicators:false){
+          HStack(spacing:7){
             ForEach(CanvasKind.allCases,id:\.self){kind in
                 Button {model.add(kind)} label:{
                     HStack(spacing:5){
                         Image(systemName:kind.icon).foregroundStyle(kind.tint)
                         Text(kind.name).lineLimit(1)
-                    }.font(.system(size:12,weight:.medium)).padding(.horizontal,10)
+                    }.font(.system(size:12,weight:.medium)).padding(.horizontal,8)
                         .frame(height:28).background(kind.tint.opacity(0.07),in:RoundedRectangle(cornerRadius:7))
                 }.buttonStyle(.plain).help("添加"+kind.name)
             }
-            Spacer(minLength:0)
+          }
+            }
         }.padding(.horizontal,13).frame(height:48).disabled(model.busy || model.boardId.isEmpty)
     }
     private var hint:some View {
@@ -68,7 +94,7 @@ struct TrueCanvas:View {
                 Label(port.label,systemImage:"circle.fill").foregroundStyle(port.tint)
             }
             Spacer()
-            Text("VidMuse 生成和 ElevenLabs 配音可能计费。运行全部节点会跳过已完成、失败和合成节点。").font(.caption).foregroundStyle(muted)
+            Text("数字人可连接角色参考、分镜和白棚配音。云端生成可能计费。运行全部节点会跳过已完成、失败和合成节点。").font(.caption).foregroundStyle(muted)
         }.lineSpacing(4).frame(maxWidth:.infinity,alignment:.leading)
     }
     private var foot:some View {
@@ -89,7 +115,7 @@ struct TrueCanvas:View {
                 VStack(spacing:0){palette;Divider();CanvasGraph(model:model)}
                 Divider()
                 Group{
-                    if let row=model.current{CanvasInspector(model:model,row:row)}
+                    if let row=model.current{CanvasInspector(model:model,store:m.recipes,row:row)}
                     else{hint}
                 }.padding(15).frame(width:292)
             }

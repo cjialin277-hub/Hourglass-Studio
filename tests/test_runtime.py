@@ -78,7 +78,7 @@ def verify(app, movie=False):
         pycmd = [python,"-ISBu",res/"production.py",home/"work"]
         assert run(pycmd+["--read"],dict(op="get",id="one"))["value"]["title"] == "本地样片"
         assert run(pycmd+["--write"],dict(op="save",id="one",title="已保存"))["ok"]
-        assert info["OrynCandidateRevision"] == "Evolution-140"
+        assert info["OrynCandidateRevision"] == "Evolution-145"
         assert run([contents/"MacOS/Oryn","--job",home/"work"],dict(op="list"))["value"][0]["title"]=="已保存"
         report["packagedAppJob"] = True
         if movie:

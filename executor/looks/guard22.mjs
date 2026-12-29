@@ -1,4 +1,4 @@
-// Stage 2.2. The native helper parses the UTF-8 source
+// StageKit 3.0. The native helper parses the UTF-8 source
 // without evaluating the scene. AST tokens (not raw words in
 // comments, strings or template text) implement the guard_2_0 policy.
 // BEGIN PORTABLE
@@ -140,6 +140,11 @@ function prepareScene22(source) {
         }else safe(n.property.name)
         break
       case 'CallExpression':{
+        const method=n.callee.property?.name||n.callee.name
+        if(method==='svgPath'||method==='flowParticles'){
+          const path=constant(n.arguments[0],s,0,true)
+          if(typeof path==='string')path30(path)
+        }
         go(n.callee);n.arguments.forEach(go);break
       }
       case 'TemplateLiteral':n.expressions.forEach(go);break
