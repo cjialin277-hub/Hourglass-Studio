@@ -226,7 +226,7 @@ if __name__ == '__main__':
     resources, approved, pending = [Path(arg).resolve() for arg in sys.argv[1:4]]
     assert 'hourglass studio' not in str([approved,pending]).casefold()
     sys.path.insert(0,str(resources))
-    probes = Path(__file__).resolve().parents[2]/'recheck138/render/jianying'
+    probes = Path(__file__).resolve().parents[2]/'recheck140/render/jianying'
     probes.mkdir(exist_ok=True,parents=True)
     with tempfile.TemporaryDirectory(dir=probes) as tmp:
         scratch = Path(tmp)

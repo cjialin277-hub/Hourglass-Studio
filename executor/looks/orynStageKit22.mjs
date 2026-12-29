@@ -35,11 +35,6 @@ export function stageV22(input) {
   const ctx = surface();
   const back = surface();
 
-  const isLight = worldTheme === 'apple_white_lab' || worldTheme === 'editorial_paper';
-  const isPaper = worldTheme === 'editorial_paper';
-  const isWhite = worldTheme === 'apple_white_lab';
-  const isCinemaSet = worldTheme === 'cinema_set';
-
   // World-calibrated luxury palettes (auto-harmonized so scenes NEVER look inverted or muddy!)
   const THEMES = {
     apple_white_lab: {
@@ -100,7 +95,57 @@ export function stageV22(input) {
     },
   };
 
-  const T = THEMES[worldTheme] || THEMES.dark_cinema;
+  const validColor = c => typeof c === 'string' && /^#[a-f0-9]{6}$/i.test(c);
+  const custom = validColor(input.customTheme?.palette?.base) ? input.customTheme : null;
+  const T = { ...(Object.hasOwn(THEMES, worldTheme) ? THEMES[worldTheme] : THEMES.dark_cinema) };
+  const channels = hex => [1,3,5].map(i => parseInt(hex.slice(i,i+2),16));
+  const rgb = c => channels(validColor(c) ? c : brightCyan);
+  function luminance(hex) {
+    const [r,g,b] = channels(hex).map(n => n / 255)
+      .map(x => x <= .04045 ? x / 12.92 : ((x + .055) / 1.055) ** 2.4);
+    return .2126 * r + .7152 * g + .0722 * b;
+  }
+  function contrast(a,b) {
+    const x = luminance(a), y = luminance(b);
+    return (Math.max(x,y) + .05) / (Math.min(x,y) + .05);
+  }
+  // Move only as far as needed, testing the rounded sRGB result. Middle grey
+  // may need a slight background adjustment even against pure black or white.
+  function readable(color, against, pole, minimum) {
+    if (contrast(color, against) >= minimum) return color;
+    let lo = 0, hi = 1;
+    for (let i=0; i<10; ++i) {
+      const mid = (lo + hi) / 2;
+      if (contrast(tone(color, pole, mid), against) >= minimum) hi = mid;
+      else lo = mid;
+    }
+    return tone(color, pole, hi);
+  }
+  if (custom) {
+    for (const key of ['base','surfaceDark','ink','accent','aux','warn','mint']) {
+      if (validColor(custom.palette[key])) T[key] = custom.palette[key];
+    }
+    const black = '#000000', white = '#ffffff';
+    const light = contrast(T.base, black) >= contrast(T.base, white);
+    const pole = light ? black : white;
+    T.base = readable(T.base, pole, light ? white : black, 7);
+    T.ink = readable(T.ink, T.base, pole, 7);
+    for (const key of ['accent','aux','warn','mint']) T[key] = readable(T[key], T.base, pole, 3);
+    T.gridCol = tone(T.base,T.aux,.64);
+    T.labelOnGold = contrast(T.accent,black) >= contrast(T.accent,white) ? black : white;
+  }
+  const isLight = custom ? luminance(T.base) > luminance(T.ink) :
+    worldTheme === 'apple_white_lab' || worldTheme === 'editorial_paper';
+  const isPaper = isLight && worldTheme === 'editorial_paper';
+  const isWhite = isLight && !isPaper;
+  const isCinemaSet = !isLight && worldTheme === 'cinema_set';
+  const bounded = (v, lo, hi, fallback) => Number.isFinite(v) ? clamp(v,lo,hi) : fallback;
+  const type = custom?.typography, motion = custom?.motion;
+  const titleScale = bounded(type?.titleScale, .8, 1.25, 1);
+  const titleFamily = typeof type?.serifTitle !== 'boolean' ? null : type.serifTitle
+    ? '"Songti SC","Songti TC","STSong",serif' : '-apple-system,"PingFang SC",sans-serif';
+  const drift = [18,10].map((v,i) => bounded(motion?.drift?.[i], -48,48, bounded(s?.drift?.[i],-48,48,v)));
+  const cameraPush = bounded(motion?.pulse, .005, .12, .042);
   const base = T.base;
   const brightInk = T.ink;
   const brightGold = T.accent;
@@ -109,10 +154,6 @@ export function stageV22(input) {
   const mint = T.mint;
   const colors = Object.freeze({ bg: base, ink: brightInk, accent: brightGold, aux: brightCyan, warn, mint });
 
-  const rgb = (c) => {
-    const hex = typeof c === 'string' && /^#[a-f0-9]{6}$/i.test(c) ? c : brightCyan
-    return [1,3,5].map(i => parseInt(hex.slice(i,i+2),16))
-  };
   const rgba = (c, a = 1) => {
     if (typeof c === 'string' && c.startsWith('rgba(')) return c;
     const [r, g, b] = rgb(c);
@@ -140,7 +181,7 @@ export function stageV22(input) {
 
   // Keep the same physical subject size on a rotated 16:9 panel. At ±.98
   // the 4.2% camera push still leaves about 3% per side for drift & edges.
-  const unit = portrait ? Math.min(W * 0.46, H * 0.258) : W * 0.258;
+  const unit = (portrait ? Math.min(W * 0.46, H * 0.258) : W * 0.258) * Math.min(1,1.042/(1+cameraPush));
   const cx = portrait ? W * 0.5 : W * 0.655;
   const cy = portrait ? H * 0.56 : H * 0.515;
 
@@ -756,9 +797,9 @@ export function stageV22(input) {
   }
 
   function applyStageTransform(depth = 1) {
-    const baseZoom = 1 + 0.042 * easeInOut(p) * depth + camImpulseZoom * depth;
-    const dx = (s.drift[0] * 0.00010 * W * (p - 0.5) + envCameraPanX * 18 + camImpulseX * unit) * depth;
-    const dy = (s.drift[1] * 0.00010 * H * (p - 0.5) + envCameraPanY * 14 + camImpulseY * unit) * depth;
+    const baseZoom = 1 + cameraPush * easeInOut(p) * depth + camImpulseZoom * depth;
+    const dx = (drift[0] * 0.00010 * W * (p - 0.5) + envCameraPanX * 18 + camImpulseX * unit) * depth;
+    const dy = (drift[1] * 0.00010 * H * (p - 0.5) + envCameraPanY * 14 + camImpulseY * unit) * depth;
     ctx.setTransform(baseZoom, 0, 0, baseZoom, cx + dx, cy + dy);
     ctx.scale(unit, unit);
   }
@@ -1420,25 +1461,27 @@ export function stageV22(input) {
     ctx.restore();
 
     const maxW = portrait ? W * 0.86 : W * 0.255;
-    let titlePx = Math.round(size * (portrait ? 0.072 : 0.058));
-    ctx.save(); ctx.globalAlpha = tIn;
-    for (; titlePx >= 32; titlePx -= 2) { ctx.font = `700 ${titlePx}px "Songti SC","Songti TC","STSong",serif`; if (ctx.measureText(title).width <= maxW) break; }
+    let titlePx = Math.round(size * (portrait ? 0.072 : 0.058) * titleScale);
+    ctx.save(); ctx.globalAlpha = custom ? 1 : tIn;
+    const family = titleFamily || '"Songti SC","Songti TC","STSong",serif';
+    for (; titlePx >= 32; titlePx -= 2) { ctx.font = `700 ${titlePx}px ${family}`; if (ctx.measureText(title).width <= maxW) break; }
     if (!isLight) { ctx.shadowColor = 'rgba(2, 6, 14, 0.96)'; ctx.shadowBlur = 22; ctx.shadowOffsetY = 4; }
     else { ctx.shadowColor = 'rgba(255, 255, 255, 0.65)'; ctx.shadowBlur = 4; ctx.shadowOffsetY = 1; }
     ctx.fillStyle = brightInk;
     ctx.fillText(title, x, yTitle + (1 - tIn) * 12, maxW); ctx.restore();
 
     let subPx = Math.round(size * (portrait ? 0.040 : 0.034));
-    ctx.save(); ctx.globalAlpha = sIn;
+    ctx.save(); ctx.globalAlpha = custom ? 1 : sIn;
     for (; subPx >= 20; subPx -= 2) { ctx.font = `600 ${subPx}px "Songti SC","Songti TC","PingFang SC",serif`; if (ctx.measureText(subtitle).width <= maxW) break; }
     if (!isLight) { ctx.shadowColor = 'rgba(2, 6, 14, 0.96)'; ctx.shadowBlur = 16; ctx.shadowOffsetY = 3; }
-    ctx.fillStyle = subColor;
+    ctx.fillStyle = custom ? brightInk : subColor;
     ctx.fillText(subtitle, x, ySub + (1 - sIn) * 10, maxW); ctx.restore();
     ctx.restore();
   }
 
   const kit = Object.freeze({
     W, H, unit, colors, base, ink: brightInk, accent: brightGold, aux: brightCyan, warn, mint, tau,
+    titleScale, titleFamily, bodyOpacity: custom ? 1 : .79,
     ctx, clamp, smooth, easeOut, easeOutExpo, easeIn, easeInOut, spring, popScale, pulse, ramp, lerp,
     tone, rgba, setImpulse, setEnvState,
     halo, spark, arcStroke, orbitRing, bezierStream, rivet,
@@ -1447,6 +1490,20 @@ export function stageV22(input) {
   });
 
   const userDraw = sceneFn(kit);
+
+  // Keep the world's textured lighting under the reference colours. A separate
+  // opaque base behind the type prevents haze or bokeh washing out the ink.
+  let tint, textBase;
+  if (custom) {
+    tint = ctx.createLinearGradient(0,0,0,H);
+    tint.addColorStop(0, rgba(base,.76));
+    tint.addColorStop(.7, rgba(base,.68));
+    tint.addColorStop(1, rgba(T.surfaceDark,.84));
+    textBase = ctx.createLinearGradient(0,0,portrait ? 0 : W,portrait ? H : 0);
+    textBase.addColorStop(0, base);
+    textBase.addColorStop(portrait ? .286 : .316, base);
+    textBase.addColorStop(portrait ? .345 : .415, rgba(base,0));
+  }
 
   // Compare a few downsampled on-screen foreground pixels against the same
   // exposure before drawing. Camera drift on an empty stage is not a subject.
@@ -1468,6 +1525,7 @@ export function stageV22(input) {
     // Cache the expensive stage illumination when it is independent of time.
     if (userDraw.env || f === 0) {
       drawLivingWorld();
+      if (custom) { ctx.fillStyle = tint; ctx.fillRect(0,0,W,H); }
       if (!userDraw.env) back.drawImage(ctx.canvas,0,0);
     } else ctx.drawImage(back.canvas,0,0);
 
@@ -1490,6 +1548,11 @@ export function stageV22(input) {
     ctx.restore();
 
     drawNearBokeh();
+    if (custom) {
+      ctx.save(); ctx.resetTransform();
+      ctx.fillStyle = textBase; ctx.fillRect(0,0,W,H);
+      ctx.restore();
+    }
     if (typeof userDraw.text === 'function') userDraw.text(p, time);
 
 
@@ -1602,7 +1665,8 @@ function quick22(k,spec) {
     const portrait=W<H
     const x=portrait?W*.5:W*.065, width=W*(portrait ? .83 : .238)
     function wrap(text,size,weight,count) {
-      ctx.font=weight+' '+size+'px -apple-system, "PingFang SC", sans-serif'
+      const family=weight===700 && k.titleFamily || '-apple-system, "PingFang SC", sans-serif'
+      ctx.font=weight+' '+size+'px '+family
       let row='',rows=[]
       for(const ch of text){
         if(row && ctx.measureText(row+ch).width>width && !/[，。、；：！？%％,.!?”’》）】」…]/u.test(ch)){
@@ -1615,15 +1679,15 @@ function quick22(k,spec) {
       if(row)rows.push(row)
       return rows
     }
-    const h=wrap(title,portrait?70:61,700,portrait?2:3)
-    const step=portrait?87:78
+    const h=wrap(title,Math.round((portrait?70:61)*k.titleScale),700,portrait?2:3)
+    const step=Math.round((portrait?87:78)*k.titleScale)
     const y=(portrait?H*.147:H*.47)-(h.length-1)*step/2+(1-k.easeOut(p*6))*18
     const bar=53+65*k.easeOut(p*3)
     ctx.textAlign=portrait?'center':'left'
     ctx.fillStyle=aux;ctx.fillRect(portrait?x-bar/2:x,y-109,bar,7)
     ctx.fillStyle=ink; h.forEach((row,i)=>ctx.fillText(row,x,y+step*i,width))
     const yy=y+step*h.length
-    ctx.fillStyle=ink;ctx.globalAlpha=.79
+    ctx.fillStyle=ink;ctx.globalAlpha=k.bodyOpacity
     if(title!==line)wrap(line,portrait?39:32,500,portrait?3:4)
         .forEach((row,i)=>ctx.fillText(row,x,yy+(portrait?56:47)*i,width))
     const left=portrait?x-width/2:x, bottom=H*(portrait ? .826 : .847)

@@ -49,7 +49,9 @@ private final class Lane {
         }catch{lock.unlock();throw error}
         lock.unlock()
         let timer=DispatchSource.makeTimerSource(queue:DispatchQueue.global())
-        timer.schedule(deadline:.now()+timeout)
+        // Cruise owns its explicit stop and per-service deadlines. A transport timer
+        // must not abort an overnight wait just as a new set of topics arrives.
+        timer.schedule(deadline:timeout>0 ? .now()+timeout : .distantFuture)
         timer.setEventHandler{[weak self,weak worker] in
             guard let self,let worker else{return}
             self.lock.lock()
@@ -80,19 +82,39 @@ private final class Lane {
     }
 }
 enum Portal {
-    private static let reader=Lane("--read"),writer=Lane("--write"),job=Lane("--job")
+    private static let reader=Lane("--read"),writer=Lane("--write"),job=Lane("--job"),subscriptions=Lane("--job"),analysis=Lane("--job")
+    private static let boardsLock=NSLock()
+    private static var boards=[String:Lane]()
+    private static func boardLane(_ key:String)->Lane {
+        boardsLock.lock();defer{boardsLock.unlock()}
+        if let lane=boards[key]{return lane}
+        let lane=Lane("--job")
+        boards[key]=lane
+        return lane
+    }
+    static func stopCanvas(boardId:String){boardLane(boardId).close()}
     static func warm(){reader.warm();writer.warm()}
     static func stop(){job.close()}
-    static func close(){reader.close();writer.close();job.close()}
+    static func close(){
+        reader.close();writer.close();job.close();subscriptions.close();analysis.close()
+        boardsLock.lock();let opened=Array(boards.values);boards.removeAll();boardsLock.unlock()
+        for lane in opened{lane.close()}
+    }
     static func submit(_ q:JSON,then:@escaping(JSON)->Void) {
         let op=q["op"] as? String ?? ""
-        let lane=["list","get","readiness"].contains(op) ? reader:(op=="save" ? writer:job)
+        let boardId=q["boardId"] as? String ?? (q["board"] as? JSON)?["id"] as? String ?? ""
+        let lane=op=="canvas" ? boardLane(boardId) : op=="monitor" ? subscriptions : ["feedback","styleClone"].contains(op) ? analysis :
+            ["list","get","readiness"].contains(op) ? reader:(op=="save" ? writer:job)
         let ticket=lane.ticket
         lane.queue.async {
-            let activity = lane===job ? ProcessInfo.processInfo.beginActivity(options:[.userInitiated,.idleSystemSleepDisabled],reason:"制作本批成片") : nil
+            let automatic=op=="automate"
+            let renderingBoard=op=="canvas" && ["run","runAll"].contains(q["action"] as? String ?? "")
+            let activity = lane===job || renderingBoard ? ProcessInfo.processInfo.beginActivity(
+                options:[.userInitiated,.idleSystemSleepDisabled],
+                reason:automatic ? "自动化生产与定时巡检":renderingBoard ? "画布渲染":"制作本批成片") : nil
             defer{ if let activity{ProcessInfo.processInfo.endActivity(activity)} }
             let result:JSON
-            do {result=try lane.perform(q,timeout:lane===reader ? 6:lane===writer ? 12:8*3600,ticket:ticket)}
+            do {result=try lane.perform(q,timeout:lane===reader ? 6:lane===writer ? 12:automatic ? 0:8*3600,ticket:ticket)}
             catch{result=["ok":false,"error":"后台已停止，可重新打开工单"]}
             DispatchQueue.main.async{then(result)}
         }

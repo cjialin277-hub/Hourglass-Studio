@@ -103,8 +103,13 @@ ctx = ssl.create_default_context()
 roots = ctx.cert_store_stats()['x509_ca']
 assert roots and ctx.check_hostname and ctx.verify_mode == ssl.CERT_REQUIRED
 sys.path.insert(0,sys.argv[2])
-import production, pipeline, conductor, edit, media, providers, stage_webkit
-print(json.dumps(dict(python=sys.version.split()[0],ssl=ssl.OPENSSL_VERSION,roots=roots,sqlite=sqlite3.sqlite_version)))
+import importlib
+modules=sorted(p.stem for p in Path(sys.argv[2]).glob("*.py"))
+for name in modules:
+    m=importlib.import_module(name)
+    assert Path(m.__file__).parent==Path(sys.argv[2])
+assert "production" in modules
+print(json.dumps(dict(executor=modules,python=sys.version.split()[0],ssl=ssl.OPENSSL_VERSION,roots=roots,sqlite=sqlite3.sqlite_version)))
 """
 
 if __name__ == "__main__":

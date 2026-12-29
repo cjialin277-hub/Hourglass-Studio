@@ -130,7 +130,7 @@ if __name__=='__main__':
     resources, src = map(lambda x:Path(x).resolve(),sys.argv[1:3])
     assert 'hourglass studio' not in str(src).casefold()
     sys.path.insert(0,str(resources))
-    scratch=Path(__file__).resolve().parents[2]/'recheck138/editor'
+    scratch=Path(__file__).resolve().parents[2]/'recheck140/editor'
     scratch.mkdir(exist_ok=True,parents=True)
     with tempfile.TemporaryDirectory(dir=scratch) as folder:
         folder=Path(folder)

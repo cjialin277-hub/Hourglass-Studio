@@ -1,15 +1,37 @@
-# Oryn 频道工作台 · 2.0.0 / 138 候选版
+# Oryn 频道工作台 · 2.1.0 / 140 候选版
 
-本版供 Apple Silicon、macOS 14 及以上本机复核。仅交付独立候选，不更新正式版，不发布视频。默认目录为用户资源库的 Application Support/Oryn Preview，复测请显式指定独立的 ORYN_WORKSPACE。应用拒绝 Hourglass Studio 正式路径。
+本版供 Apple Silicon、macOS 14 及以上本机复核。仅交付独立候选，不更新正式版，不发布视频。默认目录为用户资源库的 Application Support/Oryn 2.1 Preview，复测请显式指定独立的 ORYN_WORKSPACE。应用拒绝 Hourglass Studio 正式路径。
+
+## Build 140 使用变更
+
+- 订阅与公开目录同步使用 macOS 系统或环境中的 HTTP / HTTPS 代理，支持 no_proxy。直接连接时仅允许由域名解析得到的 TUN 映射地址，不能把保留地址直接填作订阅 URL。
+- 用户主动点击生产、巡检或同步时可进行系统钥匙串授权。定时器只静默读取。自动化会话启动时预取需要的凭据，运行中不再请求授权。
+- 启动补题和后续巡航均按各源到期时间检查。立即巡检可以提前抓取，仍受冷却和预算限制。待命界面按已完成的巡检轮次合并新题。
+- 回流支持公众号长短链接、LinkedIn 作品 URL、Reddit 帖子、B 站播放器等多类链接。不可恢复的旧值如 s 或 player.html 需在原记录重新粘贴链接。旧 Reddit 标题若与合法 ID 形式相同，应核对后再同步。
+- 画布首尾改词只保护实际套用的固定句。画布预览读取该工作区已登记的最新修订，编辑与确认仍在所属频道进行。
 
 ## 频道与生产
 
 - 先选画幅、声音、文案和视觉空间。新工作区可制作免费本机样片。配方中的系统语音按本机音色清单匹配，支持带地区后缀的名称。ElevenLabs 声线 ID 填入配方，配音 API Key 与数字人 Creative Token 分别存入设置页的本机钥匙串。VidMuse 登录状态由用户主动检查。
 - 若只想使用 API 生成动效，可以先在配方中选择 API 直连，也可以先在设置里选择服务商并点击「仅存服务与密钥」。模型 ID 等字段尚未填齐时，服务保留在当前内存草稿中。回到频道配方补齐并点击「保存配方」，重启后才能沿用。写稿可保留原稿或 CLI。手排时不重写台词，动效引擎可跟随原写稿引擎或单独选择。本机模板只提供有限图形。
 - 导入监控 JSON 时，标题和正文中的多段换行分别折叠为空格，每个有效对象对应一个选题。纯文本仍按行拆分。
-- 「开启 4 条连产」按当前顺序跳过同一工作区中已待审及已确认的同名题。按规范化标题处理，不做内容语义比对。可选择仅本次重做。手动排镜与免费样片是显式单条请求。系统不从旧订单续做。常规批次、单片制作与单镜返工共享工作区互斥锁。
+- 「开启自动化生产」默认 4 条，可选 8、12、20，支持开启后先巡检或每 30、60 分钟待命补题。到上限自动结束，运行中可停止。按频道跳过已待审及已确认的同名题。按规范化标题处理，不做内容语义比对。可选择仅本次重做。手动排镜与免费样片是显式单条请求。系统不从旧订单续做。常规批次、单片制作与单镜返工共享工作区互斥锁。
 - 外部服务可能收费。生成任务有界重试，服务持续明确返回 pending 至截止时仍可能重提。获取状态断网时优先查询原任务，已成功生成的结果只重试下载，不会因本地画检再下单。终止级鉴权和余额错误停批。在途请求可能已经计费。断网、超时与媒体失败可能触发画面替补。
-- 审片可修改所选镜头的画面说明。换板、返工保留旧片和原声。MP4 及剪映草稿只能导出到库外，整体移动草稿后可在设置中重新关联。剪映专业版客户端兼容性仍待验证。
+- 审片可修改所选镜头的画面说明。新片也可改台词，按原声线重新生成单镜配音，重排时钟并保留原片。未改台词时沿用原声。MP4 及剪映草稿只能导出到库外，整体移动草稿后可在设置中重新关联。剪映专业版客户端兼容性仍待验证。
+
+## 频道、画风、订阅与回流
+
+- 多频道分别保存模板、选题和画风。先编辑文案积木，确认首尾与禁用词，再锁定保存。相同题目只在本频道避重。手动分镜沿用显式轨道。
+- 视觉空间可提取一条本地视频的前两分钟或 1 至 6 张图片。画风精调只发送测量数值与色板。提前看 3 秒本机试片再保存，之后的重做沿用原片画风。
+- 监控抽屉支持免费公开订阅、TikHub 目录、自定义接口、公开 OpenAPI 缓存检索。自定义路由仅接受固定网关下的只读查询，密钥在本机钥匙串，勿把密钥或登录资料写入查询参数。付费接口按实际请求计数，账号名称转 ID 可能额外请求一次。全局、单频道分别默认每日 50 次。每个监控源可暂停，3 次连续瞬态失败自动暂停。
+- 路由按实际接口标注范围。部分趋势为关键词、推荐流或当前返回样本中的热度。LinkedIn 关键词检索职位。头条与西瓜共用西瓜投稿与检索接口。Lemon8 主页只取上游可见动态。需要精确字段时可指定 mapping。可选择导入 132 备份中的订阅 JSON 或离线偏好 plist，按旧项目匹配，导入后保持暂停。
+- 审片页录入单条数据或导入 UTF-8 CSV/JSON。三个独立作品起按频道中位数和高表现主题反哺，支持关闭、仅统计或自动模式。用户主动点同步时才查询外部公开指标。对账与发布均留给用户。
+
+## 真画布
+
+- 第 4 页可以创建独立画布，拖动卡片和连线，保留角色参考图、镜号、台词、画面描述、音轨和镜头顺序。选择节点可单独生成、取消或重试，也可按依赖关系运行待生成节点。首尾帧按输入顺序提交，多参考模式最多连接四个角色。
+- 画布独立保存，显式选择合成节点才会把新成片登记到待审库。普通节点可与频道生产并行。登记遇到另一批次写入时，保留已合成结果供稍后重试。若多轨音色不一致或仅有原视频声音，后续人工改词使用本机声音。
+- 参考图连到云生成节点后，运行该节点会按所选服务要求传递参考素材，可能扣费。失败重试不需要认领旧请求。只有本地画风测量、白棚与系统配音可完全离线完成。
 
 ## 离线迁移和退出
 
@@ -21,29 +43,9 @@
 
 ~~~sh
 set -eu
-scratch="$(mktemp -d /private/tmp/oryn138.XXXXXXXX)"
-/usr/bin/python3 -IB build.py 138 "$scratch/Candidate"
-app="$scratch/Candidate/Oryn.app"
-codesign --verify --strict --deep "$app"
-export ORYN_ISOLATED_PATH=1
-for script in test_store test_lifecycle137 test_providers test_cloud137 test_direct
-do
-    /usr/bin/python3 -IB "tests/$script.py"
-done
-/bin/bash tests/round2.sh "$scratch/round2" "$app"
-/usr/bin/python3 -IB tests/round2_batch.py "$app" "$scratch/round2/root" "$scratch/round2-batches"
-/usr/bin/python3 -IB tests/verify_package137.py "$app"
-/usr/bin/python3 -IB tests/gates.py "$app"
-/usr/bin/python3 -IB tests/test_regressions137.py "$app"
-/usr/bin/python3 -IB tests/batch_faults.py "$app/Contents/Resources"
-/usr/bin/python3 -IB tests/test_runtime.py "$app" --movie
-/usr/bin/python3 -IB tests/test_worker.py "$app" "$scratch/metrics.json"
-/usr/bin/python3 -IB tests/test_direct.py --candidate "$app" "$scratch/interface"
-/usr/bin/python3 -IB tests/real.py 4 "$app" "$scratch/mixed/root" "$scratch/mixed"
-/usr/bin/python3 -IB tests/endurance.py "$app" "$scratch/collection"
-/usr/bin/python3 -IB tests/test_portrait137.py "$app/Contents/Resources" "$scratch/portrait"
-/bin/bash tests/open_box.sh "$scratch/box" "$app" "$scratch/modules"
-/bin/bash tests/channel_flow137.sh "$scratch/flow" "$app" "$scratch/modules"
+scratch="$(mktemp -d /private/tmp/oryn140.XXXXXXXX)"
+/usr/bin/python3 -IB build.py 140 "$scratch/Candidate"
+/bin/bash tests/recheck21.sh "$scratch/Candidate/Oryn.app" "$scratch/checks"
 ~~~
 
 测试仅连接本机回环模拟接口或使用合成响应。UI 测试编译独立检查程序，输入空白 HOME 与临时钥匙串。工作区路径和 CLI 搜索的隔离为两个独立选项，测试要显式指定仅含测试替身与系统工具的 PATH。正式账号、历史工单、开发缓存、应用安装目录均不在交付源码内。

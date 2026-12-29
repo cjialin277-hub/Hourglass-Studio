@@ -1,4 +1,5 @@
 """Immutable single-shot revisions. The film index is the only commit point."""
+import audioop
 import contextlib
 import json
 from pathlib import Path
@@ -7,8 +8,10 @@ import shutil
 import subprocess
 import time
 import uuid
+import wave
 
 import conductor
+import copy_rules
 import media
 import pipeline
 import providers
@@ -99,6 +102,110 @@ def _remux(folder, shots, movie, total, aspect):
     return media.visual(out, total, audio=True, aspect=aspect)
 
 
+def _change_line(plan, index, value):
+    if not isinstance(value, str) or not any(c.isalnum() for c in value) or len(value.strip()) > 4096:
+        raise ValueError('请填写 1 至 4096 字的可读台词')
+    line = value.strip()
+    shots = plan['shots']
+    shot = shots[index]
+    old = shot['line']
+    if old == line:
+        return False
+    rules = copy_rules.template({'copyTemplate': plan.get('copyRules')})
+    if plan.get('canvasBoardId'):
+        # Build 139 copied the channel template even for unrelated board lines.
+        # Normalize against the original captions before editing the new revision.
+        from canvas_sequence import copy_snapshot
+        rules = copy_snapshot(rules, shots)
+    if copy_rules.hits({'shots':[{'line':line}]}, rules):
+        raise ValueError('改写内容包含本片禁用词，请调整台词')
+    if rules.get('locked'):
+        if index == 0 and not line.startswith(rules.get('fixedOpening','')):
+            raise ValueError('请保留原片锁定的开场句')
+        if index == len(shots)-1 and not line.endswith(rules.get('fixedClosing','')):
+            raise ValueError('请保留原片锁定的收尾句')
+    if shot.get('visual') == old:
+        shot['visual'] = line[:1600]
+    if shot.get('title') in (old, old[:16]):
+        shot['title'] = line[:16]
+    if plan.get('canvasBoardId'):
+        plan['copyRules'] = rules
+    shot['line'] = line
+    return True
+
+
+def _voice_recipe(plan, recipe):
+    # The current channel may have switched providers or even changed owner.
+    # Never infer a paid provider from a voice name or forward a writing key.
+    tts = plan.get('tts')
+    if tts not in ('local', 'eleven', 'elevenlabs') or not plan.get('voice') or 'voiceRate' not in plan:
+        raise ValueError('旧片未记录原配音设置，可换画面，暂不能改词')
+    voice = dict(tts=tts, voice=plan['voice'], rate=plan['voiceRate'])
+    if tts != 'local':
+        voice['voiceModel'] = plan.get('voiceModel') or 'eleven_multilingual_v2'
+        if recipe.get('_elevenKey'):
+            voice['_elevenKey'] = recipe['_elevenKey']
+    return voice
+
+
+def _samples(wav):
+    if (wav.getnchannels(), wav.getsampwidth(), wav.getframerate()) != (1, 2, media.RATE):
+        raise ValueError('配音格式需为 48 kHz 单声道 PCM')
+    return wav.getnframes()
+
+
+def _copy_pcm(source, dest, count):
+    while count:
+        chunk = source.readframes(min(count, media.RATE * 4))
+        if not chunk or len(chunk) % 2:
+            raise ValueError('原片配音文件不完整')
+        dest.writeframesraw(chunk)
+        count -= len(chunk) // 2
+
+
+def _revoice(folder, revision, plan, index, voice):
+    """Replace one PCM interval. Never run the breath detector over unchanged shots."""
+    shots = plan['shots']
+    target = shots[index]
+    start = target['start'] * media.TICK
+    end = start + target['frames'] * media.TICK
+    aligned = plan['frames'] * media.TICK
+    path = revision / ('voice-%03d.wav' % index)
+    with wave.open(str(pipeline._safe(folder/'master.wav')), 'rb') as source:
+        samples = _samples(source)
+        if (plan.get('rate') != media.RATE or samples != plan.get('samples') or
+                round(samples / media.TICK) != plan['frames']):
+            raise ValueError('原片配音与时间轴不匹配')
+        providers.speak([target['line']], voice, path)
+        with wave.open(str(path),'rb') as audio:
+            n = _samples(audio)
+            pcm = audio.readframes(n)
+            if n < 2400 or len(pcm) != 2*n or audioop.rms(pcm,2) < 20:
+                raise ValueError('新台词配音过短、静音或不完整')
+        # Round up so the replacement never loses its final syllable.
+        # Retain the same 12-frame minimum as a newly generated shot.
+        target['frames'] = max(12, (n + media.TICK - 1) // media.TICK)
+        pcm = pcm.ljust(2 * target['frames'] * media.TICK, b'\0')
+        with wave.open(str(path),'wb') as take:
+            take.setparams((1,2,media.RATE,0,'NONE','not compressed'))
+            take.writeframes(pcm)
+        with wave.open(str(revision/'master.wav'),'wb') as dest:
+            dest.setparams((1,2,media.RATE,0,'NONE','not compressed'))
+            _copy_pcm(source, dest, start)
+            dest.writeframesraw(pcm)
+            if end < aligned:
+                # The original take may end a fraction of a frame early.
+                # Match media.clock's final shot slice and pad only that gap.
+                source.setpos(end)
+                _copy_pcm(source, dest, min(samples, aligned) - end)
+                dest.writeframesraw(b'\0' * (2 * max(0, aligned - samples)))
+    cursor = 0
+    for shot in shots:
+        shot['start'] = cursor
+        cursor += shot['frames']
+    plan.update(frames=cursor, samples=cursor * media.TICK)
+
+
 def _redo(root, q):
     start = time.monotonic()
     row = _record(root, q.get('id'), q.get('expectedPath'))
@@ -118,14 +225,26 @@ def _redo(root, q):
     aspect = plan.get('aspect', '16:9')
     media.dimensions(aspect)
     recipe = dict(q.get('recipe', {}), world=plan['world'], aspect=aspect)
-    material = ['master.wav']
+    # Retain the film's original look even if a channel changed or removed it.
+    recipe.pop('customTheme',None)
+    recipe.pop('styleId',None)
+    if plan.get('customTheme'):
+        import style_clone
+        recipe['customTheme']=style_clone.clean_theme(plan['customTheme'])
+    revoice = 'line' in q and _change_line(plan, index, q['line'])
+    material = [] if revoice else ['master.wav']
+    if revoice:
+        voice = _voice_recipe(plan, recipe)
+        recipe.pop('_elevenKey', None)
+        files[folder/'master.wav'] = _identity(folder/'master.wav')
     offset = 0
     for i, shot in enumerate(shots):
         if (shot['clip'] != 'clip-%03d.mp4' % i or shot['start'] != offset
                 or type(shot['frames']) is not int or shot['frames'] <= 0):
             raise ValueError('原分镜片段或时间轴已损坏')
         offset += shot['frames']
-        material.append('voice-%03d.wav' % i)
+        if i != index or not revoice:
+            material.append('voice-%03d.wav' % i)
         if i != index:
             material.append(shot['clip'])
     if offset != plan['frames'] or plan['fps'] != media.FPS:
@@ -148,13 +267,23 @@ def _redo(root, q):
     revision = root / 'Films' / row['id'] / ('rev-' + uuid.uuid4().hex)
     revision.mkdir(mode=0o700)
     try:
-        _clone(folder, revision, material)
+        if material:
+            _clone(folder, revision, material)
+        if revoice:
+            _revoice(folder, revision, plan, index, voice)
         conductor.shot_clip(revision, index, target, recipe, target['clip'])
-        plan['physical'] = _remux(revision, shots, movie, plan['frames'], aspect)
+        if revoice:
+            plan['physical'] = media.merge(revision, plan, revision/'film.mp4')
+        else:
+            plan['physical'] = _remux(revision, shots, movie, plan['frames'], aspect)
         plan['fallback'] = sum(bool(s['substituted']) for s in shots)
         plan['edit'] = dict(index=index, seconds=round(time.monotonic()-start,3))
+        if revoice:
+            plan['edit']['revoiced'] = True
         conductor.atomic(revision / 'clock.json', plan)
         updates = dict(folder=str(revision), path=str(revision/'film.mp4'), fallback=plan['fallback'])
+        if revoice:
+            updates['duration'] = plan['frames'] / media.FPS
         return _commit(root, [(row, updates, files)])[0]
     except Exception:
         shutil.rmtree(revision, ignore_errors=True)

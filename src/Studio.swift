@@ -20,7 +20,7 @@ extension View {
 }
 struct Studio:View {
     @ObservedObject var m:ChannelModel
-    let tabs=["频道与选题","分镜轨道","审片与交付"]
+    let tabs=["频道与选题","分镜轨道","审片与交付","真画布"]
     var body:some View{
         VStack(spacing:0){
             HStack(spacing:12) {
@@ -38,7 +38,7 @@ struct Studio:View {
                 }
                 Spacer()
                 Circle().fill(m.busy ? .orange:Color(red:0.05,green:0.62,blue:0.4)).frame(width:8,height:8)
-                Text(m.busy ? "制作中":"本机工作区").font(.system(size:13,weight:.medium)).foregroundStyle(muted)
+                Text(m.automationPhase=="waiting" ? "自动化待命":m.busy ? "制作中":"本机工作区").font(.system(size:13,weight:.medium)).foregroundStyle(muted)
                 Button{m.diagnostic.toggle()}label:{Image(systemName:"gearshape").font(.system(size:17)).frame(width:28,height:30)}
                   .buttonStyle(.plain).help("设置").popover(isPresented:$m.diagnostic){SettingsPane(m:m)}
             }.padding(.leading,92).padding(.trailing,26).frame(height:72).background(.white)
@@ -46,14 +46,15 @@ struct Studio:View {
             Group{
                 if m.tab==0 {TopicsPane(m:m)}
                 else if m.tab==1 {EditPane(m:m)}
+                else if m.tab==3 {TrueCanvas(m:m)}
                 else {ReviewPane(m:m)}
             }.padding(.horizontal,26).padding(.vertical,19).frame(maxWidth:.infinity,maxHeight:.infinity)
             HStack(spacing:9){
                 if m.busy{ProgressView().controlSize(.small)}
                 else{Image(systemName:"tray.full")}
-                Text(m.busy ? m.runningTitle : (m.status.isEmpty ? "本地保存   ·   制作完成后由你确认":m.status)).lineLimit(1)
+                Text(m.busy ? m.runningTitle : (m.status.isEmpty ? "本地保存   ·   制作完成后由你确认":m.status)).lineLimit(1).help(m.busy ? m.runningTitle:m.status)
                 Spacer()
-                if m.busy{Button("停止制作"){Portal.stop()}.buttonStyle(.bordered)}
+                if m.busy{Button(m.automating ? "停止自动化":"停止制作"){m.stopProduction()}.buttonStyle(.bordered).disabled(m.stopping)}
                 Text("待审 \(m.pending.count)    ·    全部 \(m.files.count)").monospacedDigit()
             }.font(.system(size:13)).foregroundStyle(muted).padding(.horizontal,30).frame(height:40).background(.white)
         }
@@ -129,6 +130,7 @@ struct TopicsPane:View{
                     Button{m.addSource()}label:{Label("导入选题",systemImage:"square.and.arrow.down")}.buttonStyle(.bordered).disabled(m.busy)
                 }
                 Divider()
+                MonitorSummary(m:m)
                 HStack{
                     Text("每行一题，标题与简介之间用 | 分隔").font(.system(size:13)).foregroundStyle(muted)
                     Spacer()
@@ -150,24 +152,12 @@ struct TopicsPane:View{
                     .padding(13).background(fog.opacity(0.7),in:RoundedRectangle(cornerRadius:12))
                     .overlay(RoundedRectangle(cornerRadius:12).stroke(rule))
                     .disabled(m.busy).onChange(of:m.topics){ m.storeTopics() }
-                HStack(spacing:7){
-                    Image(systemName:"waveform.circle.fill")
-                    Text("整轨配音").fontWeight(.medium)
-                    Image(systemName:"chevron.right").font(.caption2)
-                    Text("并行出镜")
-                    Image(systemName:"chevron.right").font(.caption2)
-                    Text("合片后待审")
+                HStack{
+                    Toggle("仅本次允许重做已完成选题",isOn:$m.allowRepeat).disabled(m.busy)
                     Spacer()
-                    Text("1080p  ·  60 fps").monospacedDigit()
-                }.font(.system(size:13)).foregroundStyle(muted)
-                Toggle("仅本次允许重做已完成选题",isOn:$m.allowRepeat).disabled(m.busy).font(.callout)
-                Divider()
-                HStack(spacing:10){
-                    Button("排分镜"){m.newPlan()}.buttonStyle(ActionStyle())
-                    Button("只做下一条"){m.start(false,one:true)}.buttonStyle(ActionStyle())
-                    Spacer()
-                    Button{m.start()}label:{Label("开启 4 条连产",systemImage:"play.fill")}.buttonStyle(ActionStyle(primary:true))
-                }.disabled(m.busy || m.pool.isEmpty)
+                    Text("1080p  ·  60 fps").monospacedDigit().foregroundStyle(muted)
+                }.font(.callout)
+                AutomationBar(m:m)
             }.padding(22).frame(maxWidth:.infinity,maxHeight:.infinity).panel()
         }
     }
@@ -223,10 +213,7 @@ struct EditPane:View{
                     ShotRail(folder:f.folder,shots:m.shots,selected:m.index,select:{m.seek($0)},change:{m.redo($0,$1)})
                         .frame(maxWidth:.infinity,maxHeight:.infinity).disabled(m.busy || !f.editable)
                     HStack{
-                        Text("第 \(m.index+1) 镜   ·   "+m.chapter).lineLimit(1)
-                        Spacer()
-                        TextField("画面调整说明 · 可选",text:$m.visualChange).frame(maxWidth:230).disabled(m.busy || !f.editable)
-                        Button("重做此镜"){m.redo(m.index)}.disabled(m.busy || !f.editable)
+                        ShotTextEditor(m:m,editable:f.editable)
                         Button("预览成片"){m.navigate(2)}.buttonStyle(ActionStyle(primary:true))
                     }
                 }else{
@@ -277,6 +264,7 @@ struct ReviewPane:View {
                     HStack{
                         Text(f.title).font(.system(size:21,weight:.bold)).lineLimit(1)
                         Spacer()
+                        FeedbackButton(m:m)
                         if f.editable{
                             Button(m.reviewing ? "暂停连播":"连播本批"){m.playBatch()}.buttonStyle(.bordered).disabled(m.busy)
                         }
@@ -298,13 +286,7 @@ struct ReviewPane:View {
                                 }
                             }
                         }
-                        HStack{
-                            Text(m.chapter).font(.system(size:15)).lineLimit(1)
-                            if f.editable {
-                                TextField("画面调整说明 · 可选",text:$m.visualChange).frame(maxWidth:230)
-                                Button("重做此镜"){m.redo(m.index)}
-                            }
-                        }.disabled(m.busy)
+                        ShotTextEditor(m:m,editable:f.editable)
                     }
                     Divider()
                     HStack(spacing:10){
@@ -312,7 +294,13 @@ struct ReviewPane:View {
                         if m.batchFilms.count>1 && f.editable{
                             Button("确认本批 \(m.batchFilms.count) 条"){m.approve(true)}.buttonStyle(ActionStyle())
                         }
-                        Button("第 \(m.index+1) 镜换板"){m.redo(m.index,"card")}.buttonStyle(ActionStyle()).disabled(!f.editable || m.shots.isEmpty)
+                        Menu {
+                            Button("信息卡"){m.redo(m.index,"card")}
+                            Button("代码动画"){m.redo(m.index,"code")}
+                            Button("数字人"){m.redo(m.index,"avatar")}
+                            Button("AI 视频"){m.redo(m.index,"video")}
+                        } label:{Text("第 \(m.index+1) 镜换轨重做")}.fixedSize().controlSize(.large)
+                            .disabled(!f.editable || m.shots.isEmpty)
                         Spacer()
                         Menu{
                             Button("导出 MP4 成片"){m.exportMovie()}
@@ -324,6 +312,7 @@ struct ReviewPane:View {
                     VStack(spacing:17){
                         Image(systemName:"film.stack").font(.system(size:40)).foregroundStyle(accent)
                         Text("尚无成片").font(.title2.bold())
+                        FeedbackButton(m:m)
                         Button("返回选题池"){m.navigate(0)}.buttonStyle(ActionStyle(primary:true))
                     }.frame(maxWidth:.infinity)
                     Spacer()

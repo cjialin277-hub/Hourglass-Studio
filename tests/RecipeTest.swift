@@ -32,8 +32,9 @@ import Foundation
         precondition(store.draft.voice == "Meijia" && store.channel == "实验频道")
         let original = try Data(contentsOf:file)
         let disk = try JSONSerialization.jsonObject(with:original) as! [String:Any]
-        let items = disk["copies"] as! [String:[String:Any]]
-        precondition(items["tech"]?["referenceSeconds"] as? Int == 167)
+        let profiles = disk["channels"] as! [[String:Any]]
+        let items = profiles[0]["templates"] as! [[String:Any]]
+        precondition(items.first{$0["id"] as? String=="tech"}?["referenceSeconds"] as? Int == 167)
         let reloaded = RecipeStore(root:dir)
         precondition(reloaded.recipe["aspect"] as? String == "9:16")
         precondition(reloaded.selected == "product" && reloaded.seconds == "180")

@@ -14,7 +14,7 @@ import unittest
 import uuid
 
 BASE = Path(__file__).resolve().parents[1]
-RUNS = BASE.parent / "recheck138" / "batchtests"
+RUNS = BASE.parent / "recheck140" / "batchtests"
 RUNS.mkdir(parents=True, exist_ok=True)
 source = BASE / "executor"
 if len(sys.argv) > 1 and sys.argv[1].endswith("Resources"):
@@ -176,9 +176,8 @@ class Faults(unittest.TestCase):
         import subprocess
         modules = self.root / "Resources"
         modules.mkdir()
-        for name in ("production", "conductor", "providers", "pipeline", "stage_webkit", "media"):
-            file = name + ".py"
-            (modules / file).write_bytes((source / file).read_bytes())
+        for file in (*source.glob("*.py"), *source.glob("*.json")):
+            (modules / file.name).write_bytes(file.read_bytes())
         fixture = self.root / "offline-provider"
         fixture.write_text("""#!/usr/bin/python3 -I
 from pathlib import Path

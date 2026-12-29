@@ -1,12 +1,16 @@
 """One draft, one audio master, parallel pictures, a physical check and a human queue."""
 import hashlib, time, re, unicodedata, uuid, os, json, concurrent.futures, tempfile, shutil
 from pathlib import Path
-import providers, stage_webkit, media, pipeline
+import providers, stage_webkit, media, pipeline, copy_rules
 
 def atomic(path,data):
     with tempfile.NamedTemporaryFile(mode='w',dir=path.parent,delete=False) as f:
-        json.dump(data,f,ensure_ascii=False,allow_nan=False,indent=2)
-    os.replace(f.name,path)
+        try:
+            json.dump(data,f,ensure_ascii=False,allow_nan=False,indent=2)
+            f.close()
+            os.replace(f.name,path)
+        finally:
+            Path(f.name).unlink(missing_ok=True)
 
 def text(value):
     return ' '.join(value.split()) if isinstance(value,str) else ''
@@ -42,6 +46,9 @@ def make_shots(draft):
     for row in draft.get('shots') or []:
         if not isinstance(row,dict) or not text(row.get('line')):continue
         s={k:text(row.get(k)) for k in ('title','visual','line','track')}
+        s['line']=row['line'].strip()
+        for k in ('blockId','blockName'):
+            if row.get(k):s[k]=text(row[k])[:100]
         if len(s['line'])>4096:raise ValueError('单镜口播超过 4096 字，请拆分')
         if s['track'] not in ('code','card','video','avatar'):s['track']='card'
         if not s['title']:s['title']=s['line'][:16]
@@ -70,7 +77,9 @@ def shot_clip(folder,idx,s,recipe,name):
     track=s['track']
     errors=[];mode=track;tries=0
     def local(code=''):
-        stage_webkit.render(out,dict(s,code=code),frames,recipe.get('world','apple_white_lab'),aspect=aspect)
+        theme = recipe.get('customTheme')
+        stage_webkit.render(out,dict(s,code=code),frames,recipe.get('world','apple_white_lab'),
+                            aspect=aspect, **({'customTheme':theme} if theme else {}))
         media.visual(out,frames,aspect=aspect)
     def board():
         nonlocal mode
@@ -133,6 +142,12 @@ def shot_clip(folder,idx,s,recipe,name):
 
 def produce(root,topic,recipe,batch):
     start=time.monotonic()
+    if recipe.get('customTheme'):
+        import style_clone
+        style = style_clone.clean_theme(recipe['customTheme'])
+        recipe = dict(recipe, customTheme=style, world=style['baseWorld'], styleId=style['id'])
+    elif str(recipe.get('styleId','')).startswith('style_'):
+        raise ValueError('找不到频道画风，请重新选择')
     aspect=recipe.get('aspect','16:9')
     if aspect not in ('16:9','9:16'):raise ValueError('画幅无效')
     ident=uuid.uuid4().hex
@@ -141,6 +156,10 @@ def produce(root,topic,recipe,batch):
     folder.mkdir(parents=True)
     row=dict(id=ident,topicKey=topic_key(topic['title']),title=topic['title'],state='drafting',path='',folder=str(folder),duration=0,
              fallback=0,total=0,batch=batch)
+    origin=dict(channelId=recipe.get("channelId") or "ch_default",copyId=recipe.get("copyId") or "tech",
+                styleId=recipe.get("styleId") or "builtin:"+recipe.get("world","apple_white_lab"),
+                sourceId=text(topic.get("sourceId"))[:100])
+    row.update(origin)
     pipeline.save(root,row)
     try:
         draft=providers.draft(topic,recipe)
@@ -151,7 +170,16 @@ def produce(root,topic,recipe,batch):
         def unavailable(err):raise ValueError('配音失败，请检查音色、订阅或余额') from err
         providers.submit_poll_retry_or_fallback(voice,unavailable)
         plan=media.clock(folder,shots)
-        plan.update(aspect=aspect,title=row['title'],world=recipe.get('world','apple_white_lab'),voice=recipe.get('voice','Tingting'))
+        plan.update(origin)
+        if recipe.get('customTheme'):
+            plan['customTheme']=recipe['customTheme']
+        # Revoice uses the immutable channel choices. Keep the 48 kHz sample rate distinct.
+        template=copy_rules.template(recipe)
+        rules={k:template[k] for k in ('locked','forbiddenWords','fixedOpening','fixedClosing') if k in template}
+        plan.update(aspect=aspect,title=row['title'],world=recipe.get('world','apple_white_lab'),
+                    voice=recipe.get('voice') or 'Tingting',tts=recipe.get('tts','local'),
+                    voiceModel=recipe.get('voiceModel','eleven_multilingual_v2'),
+                    voiceRate=recipe.get('rate',210),copyRules=rules)
         with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
             it=iter(enumerate(shots))
             work=set()
@@ -181,6 +209,20 @@ def produce(root,topic,recipe,batch):
 
 def execute(root,q):
     if q['op']=='list':return pipeline.list_jobs(root)
+    if q['op']=='canvas':
+        import canvas
+        return canvas.execute(root,q)
+    if q['op']=='monitor':
+        if q.get('action')=='import132':
+            return pipeline.import_subscriptions(root,q['channelId'],q['path'])
+        import monitor
+        return monitor.execute(root,q)
+    if q['op']=='feedback':
+        import feedback
+        return feedback.execute(root,q)
+    if q['op']=='styleClone':
+        import style_clone
+        return style_clone.execute(root,q)
     if q['op']=='vidmuseStatus':return providers.vidmuse_status()
     if q['op']=='capabilities':
         return providers.capabilities(q.get('recipe',{}),probe=q.get('probe') is True)
@@ -188,10 +230,11 @@ def execute(root,q):
         import jianying
         if q['op']=='relink':return jianying.relink(q['directory'],root=root)
         return jianying.export(root,q)
-    if q['op']=='batch':return batch(root,q)
+    if q['op'] in ('batch','automate'):return batch(root,q)
     if q['op'] in ('produce','redo','recover'):
         with pipeline.exclusive(root) as root:
             recovery=pipeline.recover(root)
+            _finish_interrupted(root)
             if q['op']=='recover':return recovery
             if q['op']=='redo':
                 import edit
@@ -204,51 +247,222 @@ def execute(root,q):
         return edit.execute(root,q)
     raise ValueError('未知请求')
 
+def prepare_topics(root,recipe,topics):
+    """Optional metrics must never prevent production or change the locked structure."""
+    channel=recipe.get('channelId') or 'ch_default'
+    items=list(topic_pool(topics))
+    if (root/'Monitor/items.json').is_file():
+        try:
+            import monitor
+            origins={topic_key(x['title']):x.get('sourceId','') for x in monitor.queued_topics(root,channel)}
+            for item in items:
+                source=origins.get(topic_key(item['title']))
+                if source:item['sourceId']=source
+        except (OSError,ValueError,KeyError,TypeError):pass
+    if recipe.get('feedbackMode','auto')=='auto' and (root/'Feedback/records.json').is_file():
+        try:
+            import feedback
+            insight=feedback.derive_channel_feedback(root,channel)
+            if insight.get('count',0)>=3:
+                recipe=dict(recipe,writingGuidance=insight.get('writingGuidance','')[:500])
+                if recipe.get('topicOrder','feedback_first')=='feedback_first':
+                    items=feedback.score_topics(items,insight)
+        except (OSError,ValueError,KeyError,TypeError,ArithmeticError):pass
+    return recipe,items
+
+def _finish_interrupted(root):
+    """Only called after acquiring the batch lock. Never restart a stopped cruise."""
+    path=root/'automation.json'
+    if not path.is_file():
+        return
+    try:
+        if pipeline._safe(path).stat().st_size>16384:
+            return
+        previous=json.loads(path.read_bytes())
+        if not isinstance(previous,dict) or previous.get('phase') not in ('waiting','producing','polling'):
+            return
+        batch_id=previous.get('batch')
+        target=previous.get('target')
+        if (not isinstance(batch_id,str) or not re.fullmatch(r'[a-f0-9]{32}',batch_id)
+                or type(target) is not int or not 1<=target<=20):
+            return
+        done=sum(1 for row in pipeline.list_jobs(root)
+                 if row.get('batch')==batch_id and row.get('state') in ('awaiting_human','approved'))
+        previous.update(phase='done',complete=done,nextPollAt=0,
+                        summary='自动化已停止 · 已完成 %d/%d 条，已完成成片保留'%(done,target))
+        atomic(path,previous)
+    except (ValueError,RecursionError,OSError):
+        # A damaged UI progress file cannot prevent recovery of actual film rows.
+        pass
+
+
+def _cruise_delay(minutes):
+    if (minutes and os.getenv('ORYN_TEST_LOOPBACK')=='1' and os.getenv('ORYN_ISOLATED_PATH')=='1'):
+        value=os.getenv('ORYN_TEST_CRUISE_SECONDS','')
+        if re.fullmatch(r'[1-9][0-9]{0,3}',value):
+            return min(int(value),minutes*60)
+    return minutes*60
+
+
+def _no_supply(result,key):
+    """Avoid a countdown that cannot yield a new item, e.g. after all sources pause."""
+    active=[s for s in result.get('sources',[]) if s.get('enabled') and s.get('autoEnqueue')]
+    if not active:
+        return '选题用尽，没有启用自动入池的监控源'
+    paid_limit=(result.get('dailyUsed',0)>=result.get('dailyCap',50)
+                or result.get('channelUsed',0)>=result.get('channelCap',50))
+    for src in active:
+        if src.get('provider')=='tikhub' and (not key or paid_limit):
+            continue
+        if re.search(r'(?:HTTP |接口返回错误 )(?:401|402|403)\b',src.get('status','')):
+            continue
+        return ''
+    return '选题用尽，监控源授权不可用或今日预算已用尽'
+
+
+def _poll_supply(root,channel,key):
+    import monitor
+    try:
+        result=monitor.execute(root,dict(action='poll',force=False,channelId=channel,_tikhubKey=key,freeOnly=not key))
+        reason=_no_supply(result,key)
+    except providers.Fatal:
+        raise
+    except (OSError,ValueError,TypeError,KeyError,RuntimeError):
+        reason='本次巡检未完成，请检查监控源配置'
+    try:
+        return monitor.queued_topics(root,channel),reason
+    except providers.Fatal:
+        raise
+    except (OSError,ValueError,TypeError,KeyError,RuntimeError):
+        return [],'监控选题池暂时不可读'
+
+
 def batch(root,q):
     with pipeline.exclusive(root) as root:
         pipeline.recover(root)
+        _finish_interrupted(root)
         return _batch(root,q)
 
+
 def _batch(root,q):
-    """A completed file, never a submitted topic, consumes one batch slot."""
-    target=q.get('count',4)
-    if type(target) is not int or target not in range(1,5):raise ValueError('一次可制作 1 至 4 条')
+    """One lock, one batch id and a single success counter across all monitor polls."""
+    automated=q.get('op')=='automate'
+    target=q.get('autoTarget' if automated else 'count',4)
+    if type(target) is not int or not 1<=target<=(20 if automated else 4):
+        raise ValueError('自动化目标须为 1 至 20 条' if automated else '一次可制作 1 至 4 条')
+    pull=q.get('autoPullMonitor',True) if automated else False
+    minutes=q.get('cruiseMode',0) if automated else 0
+    if type(pull) is not bool or type(minutes) is not int or minutes not in (0,30,60):
+        raise ValueError('请选择定量生产或每 30 / 60 分钟巡检')
+    session=q.get('sessionId',uuid.uuid4().hex) if automated else ''
+    if automated and (not isinstance(session,str) or not re.fullmatch(
+            r'(?:[0-9A-Fa-f]{32}|[0-9A-Fa-f]{8}-(?:[0-9A-Fa-f]{4}-){3}[0-9A-Fa-f]{12})',session)):
+        raise ValueError('自动化会话编号无效')
+    recipe0=q.get('recipe',{})
+    topics=q.get('topics',[])
+    if not isinstance(recipe0,dict) or not isinstance(topics,list):
+        raise ValueError('请检查频道配方及选题列表')
+    recipe0={k:v for k,v in recipe0.items() if k!='_tikhubKey'}
+    channel=recipe0.get('channelId') or 'ch_default'
     root.mkdir(parents=True,exist_ok=True)
     start=time.monotonic()
-    report=dict(batch=uuid.uuid4().hex,target=target,films=[],complete=0,skipped=[],reason='选题用尽')
-    streak=0
+    report=dict(batch=uuid.uuid4().hex,target=target,films=[],complete=0,skipped=[],reason='选题用尽',alreadyMade=0)
     path=root/('batch-'+report['batch']+'.json')
+    status=pipeline._safe(root/'automation.json') if automated else None
+    title=''
+    polls=0
+
+    def progress(phase,summary,next_poll=0):
+        if status:
+            atomic(status,dict(sessionId=session,batch=report['batch'],phase=phase,title=title,polls=polls,
+                               complete=report['complete'],target=target,nextPollAt=next_poll,summary=summary))
+
     finished=set()
     if q.get('allowRepeat') is not True:
         for entry in pipeline.list_jobs(root):
+            if (entry.get('channelId') or 'ch_default')!=channel:continue
             if entry.get('state') in ('awaiting_human','approved'):
                 finished.add(entry.get('topicKey') or topic_key(entry.get('title')))
-    report['alreadyMade']=0
-    for item in topic_pool(q['topics']):
-        if topic_key(item['title']) in finished:
-            report['alreadyMade']+=1
-            continue
-        if shutil.disk_usage(root).free<1024**3:
-            report['reason']='磁盘剩余不足 1 GB'
-            break
-        try:
-            film=produce(root,item,q.get('recipe',{}),report['batch'])
-            if film['state']!='awaiting_human' or film['total']<1:raise ValueError('未取得待审成片')
-        except providers.Fatal as e:
-            report['reason']=str(e)[:180];break
-        except Exception as e:
-            report['skipped'].append(dict(title=item['title'],kind=type(e).__name__))
-            continue
-        report['films'].append(film)
-        report['complete']+=1
-        streak=streak+1 if film['fallback']*5>film['total']*3 else 0
-        if report['complete']==target:
-            report['reason']='已达上限';break
-        if streak>=2:
-            report['reason']='连续两条替补镜头超过 60%，请核对素材服务';break
-        atomic(path,dict(report,reason='制作中',seconds=round(time.monotonic()-start,3)))
+
+    def run():
+        nonlocal title,polls
+        streak=0
+        seen=set()
+        pending=list(topics)
+        low_space='磁盘剩余不足 1 GB'
+        while True:
+            end='选题用尽，自动巡检补题未开启'
+            if pull:
+                if shutil.disk_usage(root).free<1024**3:
+                    return low_space
+                progress('polling','正在巡检监控源 · 已完成 %d/%d 条'%(report['complete'],target))
+                queued,end=_poll_supply(root,channel,q.get('_tikhubKey'))
+                # Count completed supply passes even if no source was due. The view
+                # may never observe the short polling phase between two snapshots.
+                polls+=1
+                pending.extend(queued)
+            recipe,items=prepare_topics(root,recipe0,pending)
+            pending=[]
+            for item in items:
+                key=topic_key(item['title'])
+                if key in seen:continue
+                seen.add(key)
+                if key in finished:
+                    report['alreadyMade']+=1
+                    continue
+                if shutil.disk_usage(root).free<1024**3:
+                    return low_space
+                title=item['title']
+                progress('producing','制作中 · 已完成 %d/%d 条 · %s'%(report['complete'],target,title[:48]))
+                try:
+                    film=produce(root,item,recipe,report['batch'])
+                    if film['state']!='awaiting_human' or film['total']<1:
+                        raise ValueError('未取得待审成片')
+                except providers.Fatal:
+                    raise
+                except Exception as e:
+                    report['skipped'].append(dict(title=title,kind=type(e).__name__))
+                    continue
+                report['films'].append(film)
+                report['complete']+=1
+                streak=streak+1 if film['fallback']*5>film['total']*3 else 0
+                if report['complete']==target:
+                    return '已达上限'
+                if streak>=2:
+                    return '连续两条替补镜头超过 60%，请核对素材服务'
+                progress('producing','自动化生产中 · 已完成 %d/%d 条'%(report['complete'],target))
+                atomic(path,dict(report,reason='制作中',seconds=round(time.monotonic()-start,3)))
+            if not minutes:
+                return '选题用尽'
+            if end:
+                return end
+            if shutil.disk_usage(root).free<1024**3:
+                return low_space
+            delay=_cruise_delay(minutes)
+            progress('waiting','自动化待命 · %d 分钟后巡检监控新题 · 已完成 %d/%d 条'%(
+                minutes,report['complete'],target),int(time.time())+delay)
+            time.sleep(delay)  # Worker SIGTERM ends the wait immediately. No spin or background daemon.
+
+    try:
+        report['reason']=run()
+    except providers.Fatal as e:
+        message=str(e) or '服务授权或额度不可用'
+        for secret in (q.get('_tikhubKey'),recipe0.get('_apiKey'),recipe0.get('_creativeToken'),recipe0.get('_elevenKey')):
+            if isinstance(secret,str) and secret:
+                message=message.replace(secret,'***')
+        report['reason']=message[:180]
+    except OSError:
+        report['reason']='本机存储不可用，请检查磁盘空间与写入权限'
     report['seconds']=round(time.monotonic()-start,3)
     report['summary']='本批完成 %d/%d 条 · %.1f 秒 · %s'%(report['complete'],target,report['seconds'],report['reason'])
     if report['alreadyMade']:report['summary']+=' · 跳过已完成 %d 题'%report['alreadyMade']
-    atomic(path,report)
+    if automated and report['skipped']:report['summary']+=' · 跳过异常 %d 题'%len(report['skipped'])
+    try:
+        atomic(path,report)
+    except OSError:
+        report['summary']+=' · 批次摘要写入失败'
+    try:
+        progress('done',report['summary'])
+    except OSError:
+        report['summary']+=' · 状态文件写入失败'
     return report

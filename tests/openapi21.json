@@ -1,0 +1,805 @@
+{
+ "source": "https://api.tikhub.io/openapi.json",
+ "version": "V5.3.2",
+ "sha256": "ce39ee5509405889b41708d8f672a9d0f650cb0d97f26876d8a7e48c22794285",
+ "contracts": {
+  "/api/v1/douyin/web/fetch_user_post_videos": {
+   "method": "GET",
+   "fields": [
+    "sec_user_id",
+    "max_cursor",
+    "count",
+    "filter_type",
+    "cookie"
+   ],
+   "required": [
+    "sec_user_id"
+   ]
+  },
+  "/api/v1/douyin/search/fetch_video_search_v2": {
+   "method": "POST",
+   "fields": [
+    "keyword",
+    "cursor",
+    "sort_type",
+    "publish_time",
+    "filter_duration",
+    "content_type",
+    "search_id",
+    "backtrace"
+   ],
+   "required": []
+  },
+  "/api/v1/douyin/app/v3/fetch_hot_search_list": {
+   "method": "GET",
+   "fields": [
+    "board_type",
+    "board_sub_type"
+   ],
+   "required": []
+  },
+  "/api/v1/douyin/web/fetch_one_video": {
+   "method": "GET",
+   "fields": [
+    "aweme_id",
+    "need_anchor_info"
+   ],
+   "required": [
+    "aweme_id"
+   ]
+  },
+  "/api/v1/xiaohongshu/app_v2/get_user_posted_notes": {
+   "method": "GET",
+   "fields": [
+    "user_id",
+    "share_text",
+    "cursor"
+   ],
+   "required": []
+  },
+  "/api/v1/xiaohongshu/app_v2/search_notes": {
+   "method": "GET",
+   "fields": [
+    "keyword",
+    "page",
+    "sort_type",
+    "note_type",
+    "time_filter",
+    "search_id",
+    "search_session_id",
+    "source",
+    "ai_mode"
+   ],
+   "required": [
+    "keyword"
+   ]
+  },
+  "/api/v1/xiaohongshu/app_v2/get_creator_hot_inspiration_feed": {
+   "method": "GET",
+   "fields": [
+    "cursor"
+   ],
+   "required": []
+  },
+  "/api/v1/xiaohongshu/web_v3/fetch_note_detail": {
+   "method": "GET",
+   "fields": [
+    "note_id",
+    "xsec_token",
+    "share_text"
+   ],
+   "required": []
+  },
+  "/api/v1/bilibili/web/fetch_user_post_videos": {
+   "method": "GET",
+   "fields": [
+    "uid",
+    "pn",
+    "ps",
+    "order"
+   ],
+   "required": [
+    "uid"
+   ]
+  },
+  "/api/v1/bilibili/app/fetch_search_all": {
+   "method": "GET",
+   "fields": [
+    "keyword",
+    "cursor",
+    "page_size",
+    "order"
+   ],
+   "required": [
+    "keyword"
+   ]
+  },
+  "/api/v1/bilibili/web/fetch_com_popular": {
+   "method": "GET",
+   "fields": [
+    "pn"
+   ],
+   "required": []
+  },
+  "/api/v1/bilibili/web/fetch_one_video": {
+   "method": "GET",
+   "fields": [
+    "bv_id"
+   ],
+   "required": [
+    "bv_id"
+   ]
+  },
+  "/api/v1/kuaishou/app/fetch_user_post_v2": {
+   "method": "GET",
+   "fields": [
+    "user_id",
+    "pcursor",
+    "sort"
+   ],
+   "required": [
+    "user_id"
+   ]
+  },
+  "/api/v1/kuaishou/app/search_video_v2": {
+   "method": "GET",
+   "fields": [
+    "keyword",
+    "pcursor"
+   ],
+   "required": [
+    "keyword"
+   ]
+  },
+  "/api/v1/kuaishou/web/fetch_kuaishou_hot_list_v2": {
+   "method": "GET",
+   "fields": [
+    "board_type"
+   ],
+   "required": []
+  },
+  "/api/v1/kuaishou/app/fetch_one_video": {
+   "method": "GET",
+   "fields": [
+    "photo_id"
+   ],
+   "required": [
+    "photo_id"
+   ]
+  },
+  "/api/v1/weibo/web_v2/fetch_user_posts": {
+   "method": "GET",
+   "fields": [
+    "uid",
+    "page",
+    "feature",
+    "since_id"
+   ],
+   "required": [
+    "uid"
+   ]
+  },
+  "/api/v1/weibo/app/fetch_search_all": {
+   "method": "GET",
+   "fields": [
+    "query",
+    "page",
+    "search_type"
+   ],
+   "required": [
+    "query"
+   ]
+  },
+  "/api/v1/weibo/web_v2/fetch_hot_search_summary": {
+   "method": "GET",
+   "fields": [],
+   "required": []
+  },
+  "/api/v1/weibo/web_v2/fetch_post_detail": {
+   "method": "GET",
+   "fields": [
+    "id",
+    "is_get_long_text"
+   ],
+   "required": [
+    "id"
+   ]
+  },
+  "/api/v1/wechat_channels/v2/fetch_user_videos": {
+   "method": "POST",
+   "fields": [
+    "username",
+    "last_buffer",
+    "raw"
+   ],
+   "required": [
+    "username"
+   ]
+  },
+  "/api/v1/wechat_channels/v2/fetch_channel_id_to_username": {
+   "method": "POST",
+   "fields": [
+    "channel_id",
+    "raw"
+   ],
+   "required": [
+    "channel_id"
+   ]
+  },
+  "/api/v1/wechat_search/v2/fetch_search_videos": {
+   "method": "POST",
+   "fields": [
+    "keyword",
+    "duration",
+    "sort",
+    "publish_time",
+    "offset",
+    "cursor",
+    "raw"
+   ],
+   "required": [
+    "keyword"
+   ]
+  },
+  "/api/v1/wechat_channels/v2/fetch_video_detail": {
+   "method": "POST",
+   "fields": [
+    "object_id",
+    "export_id",
+    "object_nonce_id",
+    "share_url",
+    "raw"
+   ],
+   "required": []
+  },
+  "/api/v1/wechat_mp/v2/fetch_account_articles": {
+   "method": "POST",
+   "fields": [
+    "username",
+    "page_size",
+    "offset",
+    "item_show_type",
+    "raw"
+   ],
+   "required": [
+    "username"
+   ]
+  },
+  "/api/v1/wechat_search/v2/fetch_search": {
+   "method": "POST",
+   "fields": [
+    "keyword",
+    "business_type",
+    "sort",
+    "publish_time",
+    "offset",
+    "cursor",
+    "raw"
+   ],
+   "required": [
+    "keyword"
+   ]
+  },
+  "/api/v1/wechat_mp/v2/fetch_article_stats": {
+   "method": "POST",
+   "fields": [
+    "url",
+    "raw"
+   ],
+   "required": [
+    "url"
+   ]
+  },
+  "/api/v1/zhihu/web/fetch_user_articles": {
+   "method": "GET",
+   "fields": [
+    "user_url_token",
+    "offset",
+    "limit",
+    "sort_type"
+   ],
+   "required": [
+    "user_url_token"
+   ]
+  },
+  "/api/v1/zhihu/web/fetch_video_search_v3": {
+   "method": "GET",
+   "fields": [
+    "keyword",
+    "limit",
+    "offset",
+    "search_hash_id"
+   ],
+   "required": [
+    "keyword"
+   ]
+  },
+  "/api/v1/zhihu/web/fetch_hot_list": {
+   "method": "GET",
+   "fields": [
+    "limit",
+    "desktop"
+   ],
+   "required": []
+  },
+  "/api/v1/zhihu/web/fetch_answer_detail": {
+   "method": "GET",
+   "fields": [
+    "answer_id"
+   ],
+   "required": [
+    "answer_id"
+   ]
+  },
+  "/api/v1/xigua/app/v2/fetch_user_post_list": {
+   "method": "GET",
+   "fields": [
+    "user_id",
+    "max_behot_time"
+   ],
+   "required": [
+    "user_id"
+   ]
+  },
+  "/api/v1/toutiao/app/get_user_id": {
+   "method": "GET",
+   "fields": [
+    "user_profile_url"
+   ],
+   "required": [
+    "user_profile_url"
+   ]
+  },
+  "/api/v1/xigua/app/v2/search_video": {
+   "method": "GET",
+   "fields": [
+    "keyword",
+    "offset",
+    "order_type",
+    "min_duration",
+    "max_duration"
+   ],
+   "required": [
+    "keyword"
+   ]
+  },
+  "/api/v1/toutiao/app/get_video_info": {
+   "method": "GET",
+   "fields": [
+    "group_id"
+   ],
+   "required": [
+    "group_id"
+   ]
+  },
+  "/api/v1/xigua/app/v2/fetch_one_video": {
+   "method": "GET",
+   "fields": [
+    "item_id"
+   ],
+   "required": [
+    "item_id"
+   ]
+  },
+  "/api/v1/pipixia/app/fetch_user_post_list": {
+   "method": "GET",
+   "fields": [
+    "user_id",
+    "cursor",
+    "feed_count"
+   ],
+   "required": [
+    "user_id"
+   ]
+  },
+  "/api/v1/pipixia/app/fetch_search": {
+   "method": "GET",
+   "fields": [
+    "keyword",
+    "offset",
+    "search_type"
+   ],
+   "required": [
+    "keyword"
+   ]
+  },
+  "/api/v1/pipixia/app/fetch_home_feed": {
+   "method": "GET",
+   "fields": [
+    "cursor"
+   ],
+   "required": []
+  },
+  "/api/v1/tiktok/app/v3/fetch_user_post_videos_v3": {
+   "method": "GET",
+   "fields": [
+    "sec_user_id",
+    "unique_id",
+    "max_cursor",
+    "count",
+    "sort_type"
+   ],
+   "required": []
+  },
+  "/api/v1/tiktok/app/v3/fetch_video_search_result": {
+   "method": "GET",
+   "fields": [
+    "keyword",
+    "offset",
+    "count",
+    "sort_type",
+    "publish_time",
+    "region"
+   ],
+   "required": [
+    "keyword"
+   ]
+  },
+  "/api/v1/tiktok/web/fetch_explore_post": {
+   "method": "GET",
+   "fields": [
+    "categoryType",
+    "count"
+   ],
+   "required": []
+  },
+  "/api/v1/tiktok/web/fetch_post_detail": {
+   "method": "GET",
+   "fields": [
+    "itemId",
+    "region"
+   ],
+   "required": [
+    "itemId"
+   ]
+  },
+  "/api/v1/youtube/web_v2/get_channel_videos": {
+   "method": "GET",
+   "fields": [
+    "channel_id",
+    "language_code",
+    "country_code",
+    "continuation_token",
+    "need_format"
+   ],
+   "required": [
+    "channel_id"
+   ]
+  },
+  "/api/v1/youtube/web/get_channel_id": {
+   "method": "GET",
+   "fields": [
+    "channel_name"
+   ],
+   "required": [
+    "channel_name"
+   ]
+  },
+  "/api/v1/youtube/web/search_video": {
+   "method": "GET",
+   "fields": [
+    "search_query",
+    "language_code",
+    "order_by",
+    "country_code",
+    "continuation_token"
+   ],
+   "required": [
+    "search_query"
+   ]
+  },
+  "/api/v1/youtube/web_v2/get_general_search_v2": {
+   "method": "GET",
+   "fields": [
+    "keyword",
+    "continuation_token",
+    "upload_date",
+    "type",
+    "duration",
+    "features",
+    "sort_by"
+   ],
+   "required": []
+  },
+  "/api/v1/youtube/web_v2/get_video_info": {
+   "method": "GET",
+   "fields": [
+    "video_id",
+    "language_code",
+    "need_format"
+   ],
+   "required": [
+    "video_id"
+   ]
+  },
+  "/api/v1/twitter/web/fetch_user_post_tweet": {
+   "method": "GET",
+   "fields": [
+    "screen_name",
+    "rest_id",
+    "cursor"
+   ],
+   "required": []
+  },
+  "/api/v1/twitter/web_v2/fetch_search_timeline": {
+   "method": "GET",
+   "fields": [
+    "keyword",
+    "search_type",
+    "cursor",
+    "need_format"
+   ],
+   "required": [
+    "keyword"
+   ]
+  },
+  "/api/v1/twitter/web/fetch_trending": {
+   "method": "GET",
+   "fields": [
+    "country"
+   ],
+   "required": []
+  },
+  "/api/v1/twitter/web/fetch_tweet_detail": {
+   "method": "GET",
+   "fields": [
+    "tweet_id"
+   ],
+   "required": [
+    "tweet_id"
+   ]
+  },
+  "/api/v1/instagram/v3/get_user_posts": {
+   "method": "GET",
+   "fields": [
+    "username",
+    "first",
+    "after",
+    "before",
+    "last",
+    "count"
+   ],
+   "required": [
+    "username"
+   ]
+  },
+  "/api/v1/instagram/v2/search_reels": {
+   "method": "GET",
+   "fields": [
+    "keyword",
+    "pagination_token"
+   ],
+   "required": [
+    "keyword"
+   ]
+  },
+  "/api/v1/instagram/v2/fetch_post_info": {
+   "method": "GET",
+   "fields": [
+    "code_or_url"
+   ],
+   "required": [
+    "code_or_url"
+   ]
+  },
+  "/api/v1/threads/web/fetch_user_posts": {
+   "method": "GET",
+   "fields": [
+    "user_id",
+    "end_cursor"
+   ],
+   "required": [
+    "user_id"
+   ]
+  },
+  "/api/v1/threads/web/fetch_user_info": {
+   "method": "GET",
+   "fields": [
+    "username"
+   ],
+   "required": [
+    "username"
+   ]
+  },
+  "/api/v1/threads/web/search_recent_v2": {
+   "method": "GET",
+   "fields": [
+    "query",
+    "end_cursor",
+    "exact_match",
+    "start_time",
+    "end_time"
+   ],
+   "required": [
+    "query"
+   ]
+  },
+  "/api/v1/threads/web/search_top_v2": {
+   "method": "GET",
+   "fields": [
+    "query",
+    "end_cursor",
+    "exact_match",
+    "start_time",
+    "end_time"
+   ],
+   "required": [
+    "query"
+   ]
+  },
+  "/api/v1/threads/web/fetch_post_detail": {
+   "method": "GET",
+   "fields": [
+    "post_id"
+   ],
+   "required": [
+    "post_id"
+   ]
+  },
+  "/api/v1/reddit/app/fetch_user_posts": {
+   "method": "GET",
+   "fields": [
+    "language",
+    "username",
+    "sort",
+    "after",
+    "need_format"
+   ],
+   "required": [
+    "username"
+   ]
+  },
+  "/api/v1/reddit/app/fetch_dynamic_search": {
+   "method": "GET",
+   "fields": [
+    "language",
+    "query",
+    "search_type",
+    "sort",
+    "time_range",
+    "safe_search",
+    "allow_nsfw",
+    "after",
+    "need_format"
+   ],
+   "required": [
+    "query"
+   ]
+  },
+  "/api/v1/reddit/app/fetch_popular_feed": {
+   "method": "GET",
+   "fields": [
+    "language",
+    "sort",
+    "time",
+    "filter_posts",
+    "after",
+    "need_format"
+   ],
+   "required": []
+  },
+  "/api/v1/reddit/app/fetch_post_details": {
+   "method": "GET",
+   "fields": [
+    "language",
+    "post_id",
+    "include_comment_id",
+    "comment_id",
+    "need_format"
+   ],
+   "required": [
+    "post_id"
+   ]
+  },
+  "/api/v1/linkedin/web_v2/get_user_posts": {
+   "method": "GET",
+   "fields": [
+    "url",
+    "type",
+    "start",
+    "pagination_token"
+   ],
+   "required": [
+    "url"
+   ]
+  },
+  "/api/v1/linkedin/web_v2/search_jobs": {
+   "method": "GET",
+   "fields": [
+    "keywords",
+    "geo_code",
+    "date_posted",
+    "experience_levels",
+    "company_ids",
+    "title_ids",
+    "onsite_remotes",
+    "functions",
+    "industries",
+    "job_types",
+    "sort_by",
+    "easy_apply",
+    "under_10_applicants",
+    "start"
+   ],
+   "required": []
+  },
+  "/api/v1/linkedin/web_v2/get_post_detail": {
+   "method": "GET",
+   "fields": [
+    "url"
+   ],
+   "required": [
+    "url"
+   ]
+  },
+  "/api/v1/lemon8/app/fetch_user_profile": {
+   "method": "GET",
+   "fields": [
+    "user_id"
+   ],
+   "required": [
+    "user_id"
+   ]
+  },
+  "/api/v1/lemon8/app/get_user_id": {
+   "method": "GET",
+   "fields": [
+    "share_text"
+   ],
+   "required": [
+    "share_text"
+   ]
+  },
+  "/api/v1/lemon8/app/fetch_search": {
+   "method": "GET",
+   "fields": [
+    "query",
+    "max_cursor",
+    "filter_type",
+    "order_by",
+    "search_tab"
+   ],
+   "required": [
+    "query"
+   ]
+  },
+  "/api/v1/lemon8/app/fetch_hot_search_keywords": {
+   "method": "GET",
+   "fields": [],
+   "required": []
+  },
+  "/api/v1/lemon8/app/fetch_post_detail": {
+   "method": "GET",
+   "fields": [
+    "item_id"
+   ],
+   "required": [
+    "item_id"
+   ]
+  },
+  "/api/v1/telegram/web/fetch_channel_posts": {
+   "method": "GET",
+   "fields": [
+    "channel",
+    "limit",
+    "before",
+    "after"
+   ],
+   "required": [
+    "channel"
+   ]
+  },
+  "/api/v1/telegram/web/fetch_channel_search": {
+   "method": "GET",
+   "fields": [
+    "channel",
+    "query",
+    "limit"
+   ],
+   "required": [
+    "channel",
+    "query"
+   ]
+  }
+ }
+}

@@ -31,7 +31,7 @@ enum Package {
     static let home:URL = {
         if let root=env["ORYN_WORKSPACE"]{return normalized(root.hasPrefix("/") ? root:"/")}
         if let path=selectedPath,validMigrated(path){return normalized(path)}
-        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Oryn Preview")
+        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Oryn 2.1 Preview")
     }()
     static func validMigrated(_ raw:String)->Bool{
         let u=normalized(raw)
@@ -72,6 +72,7 @@ struct Entry {
 }
 final class Desktop:NSObject,NSApplicationDelegate {
     var window:NSWindow!
+    private var model:ChannelModel?
     func applicationDidFinishLaunching(_ notification:Notification) {
         installMenus()
         Portal.warm()
@@ -83,7 +84,8 @@ final class Desktop:NSObject,NSApplicationDelegate {
         window.titleVisibility = .hidden
         window.isReleasedWhenClosed=false
         window.minSize=NSSize(width:1000,height:680)
-        let view=NSHostingView(rootView:Studio(m:ChannelModel()))
+        let channel=ChannelModel();model=channel
+        let view=NSHostingView(rootView:Studio(m:channel))
         view.sizingOptions=[]
         view.frame=rect
         window.contentView=view
@@ -95,7 +97,14 @@ final class Desktop:NSObject,NSApplicationDelegate {
     let label="Oryn"
     @objc func bring(){window.makeKeyAndOrderFront(nil);NSApp.activate()}
     @objc func refresh(){NotificationCenter.default.post(name:NSNotification.Name("ReloadShelf"),object:nil)}
-    func applicationWillTerminate(_ notification:Notification){Portal.close()}
+    func applicationWillTerminate(_ notification:Notification){
+        if let canvas=model?.canvas {
+            canvas.flush()
+            let end=Date().addingTimeInterval(3)
+            while canvas.saving && Date()<end {RunLoop.current.run(until:Date().addingTimeInterval(0.05))}
+        }
+        Portal.close()
+    }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender:NSApplication)->Bool {true}
     func installMenus(){
         let bar=NSMenu()

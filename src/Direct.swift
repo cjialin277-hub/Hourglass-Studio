@@ -1,11 +1,16 @@
 import SwiftUI
 import Security
+import LocalAuthentication
 import UniformTypeIdentifiers
 
 // Only a service identifier is serialized. Endpoints are fixed, never taken from imported topics.
 enum Direct {
     static let voiceService="https://api.elevenlabs.io/v1/text-to-speech"
     static let creativeService="https://api.elevenlabs.io/v1/mcp-creative"
+    static let tikhubService="https://api.tikhub.io/api/v1"
+    static func monitorKey(interactive:Bool)throws->String? {
+        try Vault().readIfPresent(tikhubService,interactive:interactive)
+    }
     static let names = ["OpenAI","OpenRouter","DeepSeek","Gemini"]
     static let urls = ["https://api.openai.com/v1","https://openrouter.ai/api/v1",
                        "https://api.deepseek.com/v1","https://generativelanguage.googleapis.com/v1beta/openai"]
@@ -29,13 +34,15 @@ enum Direct {
         }
         #if KEYCHAIN_TEST
         static var fixture:Vault?
+        // In the separately built test host, observe policy or simulate a native ACL result.
+        static var readProbe:((String,Bool)->OSStatus?)?
         #endif
         #if KEYCHAIN_TEST
         private var isolated:SecKeychain?
         init(testService:String, chain:SecKeychain){service=testService;isolated=chain}
         #endif
         private func query(_ base:String)throws -> [String:Any] {
-            guard (Direct.urls+[Direct.voiceService,Direct.creativeService]).contains(base) else{throw Failure(info:"请选择受支持的服务。")}
+            guard (Direct.urls+[Direct.voiceService,Direct.creativeService,Direct.tikhubService]).contains(base) else{throw Failure(info:"请选择受支持的服务。")}
             let baseQuery:[String:Any]=[kSecClass as String:kSecClassGenericPassword,kSecAttrService as String:service,kSecAttrAccount as String:base]
             #if KEYCHAIN_TEST
             if let chain=isolated{return baseQuery.merging([kSecMatchSearchList as String:[chain]]){_,v in v}}
@@ -64,14 +71,32 @@ enum Direct {
             var result:CFTypeRef?
             return SecItemCopyMatching(q as CFDictionary,&result)==errSecSuccess
         }
-        func read(_ base:String)throws->String{
+        func read(_ base:String,interactive:Bool=true)throws->String{
+            guard let value=try readIfPresent(base,interactive:interactive) else{
+                throw Failure(info:"请先在设置中为该服务保存密钥。")
+            }
+            return value
+        }
+        func readIfPresent(_ base:String,interactive:Bool)throws->String?{
             var q=try query(base)
+            if !interactive {
+                let context=LAContext()
+                context.interactionNotAllowed=true
+                q[kSecUseAuthenticationContext as String]=context
+            }
             q[kSecReturnData as String]=true
             q[kSecMatchLimit as String]=kSecMatchLimitOne
             var result:CFTypeRef?
+            #if KEYCHAIN_TEST
+            let context=q[kSecUseAuthenticationContext as String] as? LAContext
+            let code=Self.readProbe?(base,context?.interactionNotAllowed != true) ?? SecItemCopyMatching(q as CFDictionary,&result)
+            #else
             let code=SecItemCopyMatching(q as CFDictionary,&result)
+            #endif
+            if code==errSecItemNotFound{return nil}
+            if code==errSecUserCanceled{throw Failure(info:"已取消钥匙串授权，请重新操作并允许 Oryn 访问所选服务。")}
             guard code==errSecSuccess,let d=result as? Data,let value=String(data:d,encoding:.utf8),!value.isEmpty else{
-                throw Failure(info:code==errSecItemNotFound ? "请先在设置中为该服务保存密钥。" : "请解锁本机钥匙串并允许 Oryn 访问所选服务。")
+                throw Failure(info:"请解锁本机钥匙串并允许 Oryn 访问所选服务。")
             }
             return value
         }
@@ -82,17 +107,17 @@ enum Direct {
     }
     // Inject only the services needed by this operation. Keys never enter RecipeSettings.
     static func prepared(_ r:JSON, includeWriting:Bool=true, includeMotion:Bool=true,
-                         voice:Bool=false, avatar:Bool=false, vault:Vault=Vault())throws->JSON {
+                         voice:Bool=false, avatar:Bool=false, interactive:Bool=true, vault:Vault=Vault())throws->JSON {
         let engine=r["engine"] as? String ?? "local"
         let motion=r["motionEngine"] as? String ?? ""
         let usesAPI = (includeWriting && engine=="api") || (includeMotion && (motion=="api" || (motion.isEmpty && engine=="api")))
         var result=r
         if usesAPI{
             guard let base=r["apiBase"] as? String,urls.contains(base) else{throw Failure(info:"请在设置中选择服务。")}
-            result["_apiKey"]=try vault.read(base)
+            result["_apiKey"]=try vault.read(base,interactive:interactive)
         }
         func mediaKey(_ endpoint:String,_ environment:String,_ name:String)throws -> String{
-            if let saved=try? vault.read(endpoint){return saved}
+            if let saved=try vault.readIfPresent(endpoint,interactive:interactive){return saved}
             if let key=ProcessInfo.processInfo.environment[environment],!key.isEmpty{return key}
             throw Failure(info:"请先在设置中配置 ElevenLabs "+name+"，或允许访问本机钥匙串。")
         }
@@ -226,7 +251,7 @@ final class MediaAccess:ObservableObject {
         catch{note=error.localizedDescription}
     }
 }
-private struct MediaSecret:View{
+struct MediaSecret:View{
     let title:String
     let endpoint:String
     let changed:()->Void
@@ -264,6 +289,11 @@ struct MediaPane:View{
                 Button("检查 VidMuse 登录状态"){m.checkVidMuse()}.disabled(m.checkingVidMuse)
                 Text(m.vidMuseNote).font(.caption).foregroundStyle(muted).lineLimit(3)
             }
+            Divider()
+            Text("监控与数据回流 · TikHub").font(.headline)
+            MediaSecret(title:"TikHub API Key",endpoint:Direct.tikhubService,changed:{})
+            Text("免费订阅无需密钥。TikHub 请求可能计费，请在「管理监控源」设置每日上限。")
+                .font(.caption).foregroundStyle(muted)
         }.disabled(m.busy)
     }
 }

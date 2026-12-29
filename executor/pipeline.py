@@ -375,6 +375,62 @@ def _voice(home, narration, presenter, settings, warnings):
         warnings.append("主持人照片缺失或无法唯一匹配，请重新选择")
 
 
+def _legacy_template(project, item, index, seconds):
+    # 132 CopyAgentBridge stores percentage shares and a separate freeform anti-fluff list.
+    # Keep roles, rhythm and art directions, but never carry bot or account configuration.
+    key = _text(item.get('id')) or str(index)
+    ident = 'tpl_' + hashlib.sha256(f'{project}/{key}/{index}'.encode()).hexdigest()[:24]
+    name = _text(item.get('name')) or _text(item.get('title')) or '原频道模板 %d'%(index+1)
+    blocks = []
+    for i, b in enumerate(item.get('blocks') or []):
+        if not isinstance(b,dict):
+            continue
+        visual = _text(b.get('visualHint'))
+        track = b.get('preferredTrack')
+        weight = b.get('shots', b.get('share',1))
+        bid = _text(b.get('id')) or 'b%d'%i
+        while any(x['id']==bid for x in blocks):
+            bid += '_'
+        blocks.append(dict(id=bid, name=_text(b.get('name')) or _text(b.get('role')) or '段落 %d'%(i+1),
+                           pattern=_text(b.get('pattern')) + ('。画面提示：'+visual if visual else ''),
+                           mustHave=_text(b.get('mustHave')), enabled=b.get('enabled') is not False,
+                           shots=weight if type(weight) is int and 1<=weight<=240 else 1,
+                           preferredTrack=track if track in ('card','code','video','avatar') else 'auto'))
+    if blocks and not any('shots' in b for b in item.get('blocks') if isinstance(b,dict)):
+        import math
+        scale = math.gcd(*(b['shots'] for b in blocks))
+        for b in blocks:
+            b['shots'] //= scale
+    style = [_text(item.get('persona')) or _text(item.get('voice'))]
+    sharpness = {'balanced':'克制有立场','clear':'鲜明判断','sharp':'犀利破局'}.get(_text(item.get('sharpness')))
+    for k,label in [('audience','听众'),('toneSample','语气示例（不复述原文）')]:
+        if _text(item.get(k)):
+            style.append(label+'：'+_text(item[k]))
+    if sharpness:
+        style.append(sharpness)
+    words = item.get('forbiddenWords') or []
+    if isinstance(words, str):
+        words = re.split(r'[、,，;；\n]',words)
+    words = [_text(w) for w in words if _text(w)]
+    if item.get('antiFluffPreset') is True:
+        words += '值得注意的是、综上所述、总而言之、不可否认、毫无疑问、让我们拭目以待、是一把双刃剑、赋能、抓手、闭环生态、划时代、颠覆性革命、引发广泛热议、值得持续关注'.split('、')
+    avoid = _text(item.get('customAvoid')) or _text(item.get('avoid'))
+    if avoid:
+        style.append('避用规则：'+avoid)
+        for line in avoid.splitlines():
+            # Preserve full instructions as guidance. Literal word lists become hard exclusions.
+            if re.match(r'^(?:禁用词|禁词|禁用)[：:]',line) or re.search(r'[、,，;；]',line):
+                line = re.sub(r'^(?:禁用词|禁词|禁用)[：:]','',line)
+                words.extend(w.strip() for w in re.split(r'[、,，;；]',line) if w.strip())
+    outline = _text(item.get('outline')) or ' → '.join(b['name'] for b in blocks if b['enabled']) or name
+    duration = item.get('referenceSeconds')
+    return dict(id=ident,name=name,origin='custom',locked=item.get('locked') is True,
+                referenceSeconds=duration if type(duration) is int and 4<=duration<=7200 else seconds,
+                persona='。'.join(filter(None,style)), rhythm=_text(item.get('rhythm')), outline=outline[:1000],
+                fixedOpening=_text(item.get('fixedOpening')),fixedClosing=_text(item.get('fixedClosing')),
+                forbiddenWords=list(dict.fromkeys(words)),blocks=blocks)
+
+
 def _recipe(root, project, team, warnings):
     home = _project_dir(root, project)
     def selected(items, key):
@@ -413,7 +469,15 @@ def _recipe(root, project, team, warnings):
     outline = "\n".join(filter(None, lines)) or _text(frame.get("outline")) or name or "讲清事实、依据与结论。"
     if len(outline) > 1000:
         warnings.append("文案结构超出 1000 字，完整原稿保存在旧项目备份中")
-    return dict(channel=channel, settings=settings, active=active,
+    # Keep the 138 preview fields for compatibility, plus all 132 templates for schema 2.
+    library = [v for v in team.get('copyBlueprints') or [] if isinstance(v,dict) and v.get('project',project)==project]
+    if not library and frame:
+        library = [frame]
+    templates = [_legacy_template(project,v,i,seconds) for i,v in enumerate(library)]
+    active_id = next((t['id'] for v,t in zip(library,templates) if v is copy),
+                     templates[0]['id'] if templates else active)
+    return dict(channel=channel, settings=settings, active=active, legacyProject=project,
+                templates=templates,activeTemplateId=active_id,
                 copies={active:dict(referenceSeconds=seconds, outline=outline[:1000])})
 
 
@@ -584,3 +648,54 @@ if __name__ == "__main__":
     parser.add_argument("--project", help="主项目 ID，默认优先 tech。已有频道配方始终保留")
     args = parser.parse_args()
     print(json.dumps(migrate(args.clone, args.project), ensure_ascii=False))
+
+
+def import_subscriptions(root, channel, backup):
+    """Extract only 132 Collector.Subscription fields from a user-selected offline export."""
+    import plistlib
+    import monitor
+    path=_safe(Path(backup))
+    if not path.is_file() or path.stat().st_size>16*1024*1024 or path.suffix.lower() not in ('.json','.plist'):
+        raise ValueError('请选择 16 MB 以内的订阅 JSON 或偏好备份 plist')
+    try:
+        data=path.read_bytes()
+        info=plistlib.loads(data) if path.suffix.lower()=='.plist' else json.loads(data)
+        if isinstance(info,dict):
+            choices={k[9:-7]:v for k,v in info.items() if k.startswith('Studio.3.') and k.endswith('.native')}
+            if choices:
+                recipe=_safe(root/RECIPE)
+                book=json.loads(recipe.read_bytes()) if recipe.exists() else {}
+                project=next((x.get('legacyProject') for x in book.get('channels',[]) if x.get('id')==channel),book.get('legacyProject'))
+                if project not in choices and len(choices)>1:
+                    raise ValueError('请选择对应的旧项目频道，或导入单项目备份')
+                info=choices.get(project,next(iter(choices.values())))
+            else:info=info.get('sources',info.get('native'))
+        if isinstance(info,(str,bytes)):info=json.loads(info)
+    except (plistlib.InvalidFileException,json.JSONDecodeError,RecursionError) as e:
+        raise ValueError('无法读取旧订阅备份') from e
+    if not isinstance(info,list):raise ValueError('未发现旧版订阅')
+    folder=monitor._workspace(root,channel)
+    catalog={r['routeId']:r for r in monitor.routes(root)}
+    pending=[]
+    for item in info:
+        if not isinstance(item,dict):continue
+        route=str(item.get('kind',''))
+        if route.startswith('x.'):route='twitter.'+route[2:]
+        if route not in catalog:continue
+        query=item.get('query','')
+        if not isinstance(query,str):continue
+        try:
+            pending.append(monitor._prepare(catalog[route],dict(query=query,enabled=False,
+                         intervalMinutes=item.get('minutes',30),label=item.get('label')),channel))
+        except (ValueError,TypeError):continue
+    if not pending:raise ValueError('无可识别的旧版订阅，未修改现有来源')
+    with monitor._locked(folder):
+        state=monitor._state(folder)
+        seen={(s['routeId'],s['query']) for s in state['sources'] if s['channelId']==channel}
+        for item in pending:
+            key=item['routeId'],item['query']
+            if key in seen:continue
+            seen.add(key)
+            state['sources'].append(dict(item,lastCheckedAt=0,nextCheckAt=0,failures=0,cooldownUntil=0,status='旧版导入 · 已暂停'))
+        monitor._store(folder,state)
+    return monitor.execute(root,dict(action='status',channelId=channel))

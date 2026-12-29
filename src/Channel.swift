@@ -1,4 +1,5 @@
 import SwiftUI
+import Darwin
 import AVKit
 import UniformTypeIdentifiers
 
@@ -11,9 +12,12 @@ extension String {
     var clean:String{trimmingCharacters(in:.whitespacesAndNewlines)}
 }
 struct Film:Identifiable {
-    let id:String,title:String,path:String,folder:String,batch:String,state:String
+    let id:String,title:String,path:String,folder:String,batch:String,state:String,channelId:String,copyId:String,styleId:String
     let duration:Double,total:Int,fallback:Int
     init(_ r:JSON){
+        channelId=r["channelId"] as? String ?? "ch_default"
+        copyId=r["copyId"] as? String ?? "tech"
+        styleId=r["styleId"] as? String ?? ""
         id=r["id"] as? String ?? ""
         title=r["title"] as? String ?? ""
         path=r["path"] as? String ?? ""
@@ -48,6 +52,10 @@ enum LocalMedia {
         return rows.map { row in
             var item=row
             item["aspect"]=plan["aspect"] as? String ?? "16:9"
+            let tts=plan["tts"] as? String
+            item["originalTTS"]=tts=="elevenlabs" ? "eleven":tts
+            item["originalVoice"]=plan["voice"] as? String
+            item["originalRate"]=plan["voiceRate"] as? Int
             return item
         }
     }
@@ -96,10 +104,33 @@ let sampleTopics="""
 final class ChannelModel:ObservableObject {
     let recipes=RecipeStore(root:Package.home)
     let shelf=PlayerShelf()
+    let monitor=MonitorModel()
+    let canvas=CanvasModel()
+    private var diskTopics=""
     @Published var tab=0
     @Published var topics=sampleTopics
     @Published var status=""
     @Published var busy=false
+    @Published private(set) var automationSession=""
+    @Published private(set) var automationPhase=""
+    @Published private(set) var automationComplete=0
+    @Published private(set) var stopping=false
+    private var automationBatch=""
+    private(set) var lastSeenPolls=0
+    private var supplyNote=""
+    var automating:Bool {!automationSession.isEmpty}
+    var autoTarget:Int {
+        get {min(20,max(1,recipes.draft.autoTarget ?? 4))}
+        set {recipes.strategy{$0.autoTarget=min(20,max(1,newValue))}}
+    }
+    var autoPullMonitor:Bool {
+        get {recipes.draft.autoPullMonitor ?? !monitor.enabled.isEmpty}
+        set {recipes.strategy{$0.autoPullMonitor=newValue;if !newValue{$0.cruiseMode=0}}}
+    }
+    var cruiseMode:Int {
+        get {let n=recipes.draft.cruiseMode ?? 0;return autoPullMonitor && [30,60].contains(n) ? n:0}
+        set {recipes.strategy{$0.cruiseMode=[30,60].contains(newValue) ? newValue:0;if $0.cruiseMode != 0{$0.autoPullMonitor=true}}}
+    }
     @Published var files=[Film]()
     @Published var film:Film?
     @Published var player:AVPlayer?
@@ -120,6 +151,15 @@ final class ChannelModel:ObservableObject {
     @Published var sampleVoice=""
     @Published var sampleChinese=true
     @Published var visualChange=""
+    @Published private var editedLine:String?
+    var lineChange:String {
+        get {editedLine ?? chapter}
+        set {editedLine=newValue}
+    }
+    var canEditLine:Bool {
+        shots.indices.contains(index) && ["local","eleven"].contains(shots[index]["originalTTS"] as? String ?? "") &&
+        !(shots[index]["originalVoice"] as? String ?? "").isEmpty && shots[index]["originalRate"] as? Int != nil
+    }
     @Published var vidMuseNote="尚未检查"
     @Published var checkingVidMuse=false
     @Published var nextWorkspace=""
@@ -127,7 +167,18 @@ final class ChannelModel:ObservableObject {
     @Published var reviewing=false
     private var playback:NSObjectProtocol?
     private var opening=true
-    var topicURL:URL { Package.home.appendingPathComponent("Topics.txt") }
+    private var channelObserver:NSObjectProtocol?
+    deinit {if let channelObserver {NotificationCenter.default.removeObserver(channelObserver)}}
+    var topicURL:URL {
+        Package.home.appendingPathComponent(recipes.channelId=="ch_default" ? "Topics.txt":"Topics-"+recipes.channelId+".txt")
+    }
+    func reloadChannel(){
+        stopReview();shelf.pause();film=nil;player=nil;files=[];shots=[];draft=[];planning=false;index=0
+        allowRepeat=false;status="";visualChange="";editedLine=nil
+        topics=LocalMedia.file(topicURL.path).flatMap{try? String(contentsOf:$0,encoding:.utf8)} ?? ""
+        diskTopics=topics;monitor.attach(self)
+        refresh();checkReady()
+    }
     var pool:[JSON]{
         topics.components(separatedBy:.newlines).compactMap{line in
             let a=line.components(separatedBy:"|")
@@ -139,7 +190,13 @@ final class ChannelModel:ObservableObject {
     var batchFilms:[Film]{guard let film else{return []};return files.filter{$0.batch==film.batch && $0.editable}}
     var chapter:String{guard shots.indices.contains(index) else{return ""};return shots[index]["line"] as? String ?? ""}
     init(){
+        channelObserver=NotificationCenter.default.addObserver(forName:Notification.Name("OrynChannelChanged"),object:nil,queue:.main){[weak self] note in
+            guard let self, let store=note.object as? RecipeStore,store===self.recipes else{return}
+            self.reloadChannel()
+        }
+        if recipes.channelId != "ch_default"{topics=""}
         if let url=LocalMedia.file(topicURL.path),let t=try? String(contentsOf:url,encoding:.utf8){topics=t}
+        diskTopics=topics;monitor.attach(self)
         if LocalMedia.file(Package.home.appendingPathComponent("VidMuse/Production/control/jobs.sqlite3").path) != nil {
             recover()
         }else{refresh()}
@@ -190,11 +247,38 @@ final class ChannelModel:ObservableObject {
         UserDefaults.standard.set(Package.normalized(u.path).path,forKey:Package.selection)
         nextWorkspace="下次打开使用 "+u.path
     }
-    func storeTopics(){
+    // Keep new subscription lines even when a user edits a topic while a fetch finishes.
+    // Lock only the read/merge/replace of this small local file, never the network call.
+    func mergeMonitor(){storeTopics(quiet:automating)}
+    @discardableResult func storeTopics(quiet:Bool=false)->Bool {
         do{
-            try FileManager.default.createDirectory(at:Package.home,withIntermediateDirectories:true)
-            try topics.write(to:topicURL,atomically:true,encoding:.utf8)
-        }catch{message="保存选题失败，请检查工作区。"}
+            let dir=Package.home.appendingPathComponent("Monitor",isDirectory:true)
+            guard WorkspacePath.resolved(dir).path==dir.path,WorkspacePath.resolved(topicURL).path==topicURL.path,
+                  topicURL.deletingLastPathComponent().path==Package.home.path else{throw CocoaError(.fileWriteNoPermission)}
+            try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:true)
+            let lock=Darwin.open(dir.appendingPathComponent(".pool.lock").path,O_CREAT|O_RDWR|O_NOFOLLOW,0o600)
+            guard lock>=0 else{throw CocoaError(.fileWriteNoPermission)}
+            defer{Darwin.close(lock)}
+            guard flock(lock,LOCK_EX)==0 else{throw CocoaError(.fileWriteNoPermission)}
+            let old=try LocalMedia.file(topicURL.path).map{try String(contentsOf:$0,encoding:.utf8)} ?? ""
+            var next=topics
+            if old != diskTopics {
+                let seen=Set((next+"\n"+diskTopics).components(separatedBy:.newlines).map{$0.clean})
+                let added=old.components(separatedBy:.newlines).filter{!$0.clean.isEmpty && !seen.contains($0.clean)}
+                if !added.isEmpty {
+                    if next==sampleTopics && !old.hasPrefix(sampleTopics){next=""}
+                    next+=(!next.isEmpty && !next.hasSuffix("\n") ? "\n":"")+added.joined(separator:"\n")
+                }
+            }
+            if next != old {try next.write(to:topicURL,atomically:true,encoding:.utf8)}
+            diskTopics=next
+            if topics != next {topics=next}
+            return true
+        }catch{
+            let info="保存选题失败，请检查工作区。"
+            if quiet || automating {status=info}else{message=info}
+            return false
+        }
     }
     func addSource(){
         let picker=NSOpenPanel()
@@ -250,15 +334,15 @@ final class ChannelModel:ObservableObject {
         }
         advance(0)
     }
-    func select(_ next:Film,shot:Int=0){
+    func select(_ next:Film,shot:Int=0,quiet:Bool=false){
         stopReview()
         let begin=ProcessInfo.processInfo.systemUptime
         shelfVersion+=1
         let tag=shelfVersion
         planning=false
-        visualChange="";index=shot;film=next
+        visualChange="";editedLine=nil;index=shot;film=next
         player=shelf.load(next)
-        if player==nil{message="找不到工作区中的成片。"}
+        if player==nil && !quiet && !automating {message="找不到工作区中的成片。"}
         shots=[]
         DispatchQueue.global(qos:.userInitiated).async {
             let rows=LocalMedia.shots(next)
@@ -282,7 +366,7 @@ final class ChannelModel:ObservableObject {
     func seek(_ i:Int){
         guard shots.indices.contains(i) else{return}
         stopReview()
-        if i != index{visualChange=""}
+        if i != index{visualChange="";editedLine=nil}
         index=i
         player?.pause()
         player?.seek(to:CMTime(value:Int64(shots[i]["start"] as? Int ?? 0),timescale:60),toleranceBefore:.zero,toleranceAfter:.zero)
@@ -301,13 +385,16 @@ final class ChannelModel:ObservableObject {
         draft=lines.map{DraftShot(line:$0)}
         planning=true;tab=1;shelf.pause()
     }
-    func refresh(prefer:String="",go:Bool=false){
+    func refresh(prefer:String="",go:Bool=false,quiet:Bool=false){
         sequence+=1
         let n=sequence
         Portal.submit(["op":"list"]){r in
             guard n==self.sequence else{return}
-            if let err=r["error"] as? String{self.message=err;return}
-            let all=(r["value"] as? [JSON] ?? []).map(Film.init)
+            if let err=r["error"] as? String{
+                if !quiet && !self.automating {self.message=err}
+                return
+            }
+            let all=(r["value"] as? [JSON] ?? []).map(Film.init).filter{$0.channelId==self.recipes.channelId}
             var groups=[String](), bucket=[String:[Film]]()
             for f in all where !f.path.isEmpty && ["approved","history","awaiting_human"].contains(f.state) {
                 if bucket[f.batch]==nil {groups.append(f.batch)}
@@ -327,9 +414,9 @@ final class ChannelModel:ObservableObject {
             self.files=list
             let id=prefer.isEmpty ? self.film?.id:prefer
             if let next=list.first(where:{$0.id==id}) ?? self.pending.first ?? list.first {
-                if self.film?.path != next.path || self.film?.state != next.state {self.select(next,shot:self.film?.id==next.id ? self.index:0)}
+                if self.film?.path != next.path || self.film?.state != next.state {self.select(next,shot:self.film?.id==next.id ? self.index:0,quiet:quiet)}
             }
-            if go || (self.opening && !self.pending.isEmpty){self.navigate(2)}
+            if self.tab != 3 && (go || (self.opening && !self.pending.isEmpty)){self.navigate(2)}
             self.opening=false
         }
     }
@@ -347,29 +434,161 @@ final class ChannelModel:ObservableObject {
     }
     func start(_ planned:Bool=false,one:Bool=false){
         guard !busy else{return}
-        storeTopics()
-        if let issue=recipes.validation{message=issue;return}
-        if recipes.dirty && !recipes.save(){message="请先检查频道配方。";return}
+        let automatic = !planned && !one
+        func fail(_ info:String){
+            if automatic {status="自动化未启动 · "+info}else{message=info}
+        }
+        guard storeTopics(quiet:automatic) else{return}
+        if let issue=recipes.validation{fail(issue);return}
+        if recipes.dirty && !recipes.save(){fail("请先检查频道配方。");return}
         var recipe=recipes.recipe
         if recipes.draft.tts=="local" {
-            guard !sampleVoice.isEmpty else{message="请等待本机音色检查完成或安装系统音色。";checkReady();return}
+            guard !sampleVoice.isEmpty else{fail("请等待本机音色检查完成或安装系统音色。");checkReady();return}
             recipe["voice"]=sampleVoice
         }
         let inputs=planned ? Self.manual(pool,draft,recipe:&recipe):pool
-        guard !inputs.isEmpty else{message="请添加选题或填写分镜台词。";return}
-        let auto=recipes.draft.engine != "local"
-        let motion=planned ? draft.contains{$0.track=="code"}:auto
-        let avatar=planned ? draft.contains{$0.track=="avatar"}:auto && !recipes.draft.presenter.isEmpty
-        do{recipe=try Direct.prepared(recipe,includeWriting:!planned,includeMotion:motion,voice:true,avatar:avatar)}
-        catch{message=error.localizedDescription;return}
+        let pull=automatic && autoPullMonitor && !monitor.enabled.isEmpty
+        guard !inputs.isEmpty || pull else{fail("请添加选题或填写分镜台词。");return}
+        let writing=recipes.draft.engine != "local"
+        let motion=planned ? draft.contains{$0.track=="code"}:writing || recipes.draft.motionEngine=="api"
+        let avatar=planned ? draft.contains{$0.track=="avatar"}:!recipes.draft.presenter.isEmpty &&
+            (writing || recipes.template.blocks.contains{$0.enabled && $0.preferredTrack=="avatar"})
+        // This entry point is a user gesture. Resolve the session's credentials
+        // here, before handing it off to the unattended worker.
+        var monitorKey:String?
+        supplyNote=""
+        do{
+            recipe=try Direct.prepared(recipe,includeWriting:!planned,includeMotion:motion,voice:true,avatar:avatar,interactive:true)
+            // Include sources still cooling down when a later cruise cycle may need them.
+            if pull && (cruiseMode>0 ? monitor.enabled.contains(where:{$0["provider"] as? String=="tikhub"}) : monitor.needsKey(force:false)){
+                monitorKey=try Direct.monitorKey(interactive:true)
+                if monitorKey==nil {
+                    guard !inputs.isEmpty || monitor.enabled.contains(where:{$0["provider"] as? String=="free_rss"}) else{
+                        throw Direct.Failure(info:"请先在设置中保存 TikHub 密钥。")
+                    }
+                    supplyNote=" · 未配置 TikHub 密钥，本轮跳过付费订阅"
+                }
+            }
+        }catch{
+            fail(error.localizedDescription)
+            message=error.localizedDescription
+            return
+        }
         let repeatOnce=planned || allowRepeat
         if !planned{allowRepeat=false}
-        produce(inputs,recipe,planned || one ? 1:4,repeatOnce:repeatOnce)
+        if automatic {automate(inputs,recipe,pull:pull,repeatOnce:repeatOnce,monitorKey:monitorKey)}
+        else {produce(inputs,recipe,1,repeatOnce:repeatOnce)}
+    }
+    private func automate(_ inputs:[JSON],_ recipe:JSON,pull:Bool,repeatOnce:Bool,monitorKey:String?){
+        let session=UUID().uuidString
+        let target=autoTarget
+        var q:JSON=["op":"automate","topics":inputs,"recipe":recipe,"allowRepeat":repeatOnce,
+                    "autoTarget":target,"autoPullMonitor":pull,"cruiseMode":pull ? cruiseMode:0,"sessionId":session]
+        q["_tikhubKey"]=monitorKey
+        lastSeenPolls=0
+        stopReview()
+        opening=false;busy=true;stopping=false;automationComplete=0;automationBatch=""
+        automationSession=session;automationPhase=pull ? "polling":"producing"
+        status=supplyNote;runningTitle="自动化生产中 · 已完成 0/\(target) 条"
+        observeAutomation(session)
+        Portal.submit(q){[weak self] response in
+            guard let self,self.automationSession==session else{return}
+            self.watch?.cancel();self.watch=nil
+            if let report=response["value"] as? JSON {
+                let films=report["films"] as? [JSON] ?? []
+                let reason=report["reason"] as? String ?? "本轮结束"
+                let summary=report["summary"] as? String ?? "已完成 \(films.count)/\(target) 条 · "+reason
+                self.finishAutomation(summary,films:films)
+            }else{
+                let reason=self.stopping ? "手动停止":response["error"] as? String ?? "制作已中断"
+                self.stopping=true
+                self.runningTitle="自动化已停止 · 正在核对本轮成片"
+                // Recovery runs only after the prior process released its workspace.
+                // Count committed movies even when interruption preceded a status write.
+                Portal.submit(["op":"recover"]){[weak self] _ in
+                    guard let self,self.automationSession==session else{return}
+                    self.readAutomation()
+                    Portal.submit(["op":"list"]){[weak self] result in
+                        guard let self,self.automationSession==session else{return}
+                        let films=(result["value"] as? [JSON] ?? []).filter {
+                            !self.automationBatch.isEmpty && $0["batch"] as? String==self.automationBatch &&
+                                $0["state"] as? String=="awaiting_human"
+                        }
+                        let count=max(films.count,self.automationComplete)
+                        self.finishAutomation("自动化已停止 · 已完成 \(count)/\(target) 条 · "+reason,films:films)
+                    }
+                }
+            }
+        }
+    }
+    private func finishAutomation(_ summary:String,films:[JSON]){
+        let merged=storeTopics(quiet:true)
+        status=summary+supplyNote+(merged ? "":" · 选题池同步失败")
+        supplyNote=""
+        automationComplete=max(automationComplete,films.count)
+        automationPhase="done";automationSession="";stopping=false
+        runningTitle="";busy=false
+        monitor.refresh()
+        refresh(prefer:films.first?["id"] as? String ?? "",go:!films.isEmpty,quiet:true)
+    }
+    func stopProduction(){
+        guard busy,!stopping else{return}
+        if automating {
+            stopping=true
+            runningTitle="正在停止自动化生产 · 已完成 \(automationComplete)/\(autoTarget) 条"
+        }
+        Portal.stop()
+    }
+    private func observeAutomation(_ session:String){
+        let next=DispatchWorkItem{[weak self] in
+            guard let self,self.automationSession==session,!self.stopping else{return}
+            self.readAutomation()
+            self.observeAutomation(session)
+        }
+        watch=next
+        DispatchQueue.main.asyncAfter(deadline:.now()+(automationPhase=="waiting" ? 4:1),execute:next)
+    }
+    private func readAutomation(){
+        guard let path=LocalMedia.file(Package.home.appendingPathComponent("automation.json").path),
+              let size=try? path.resourceValues(forKeys:[.fileSizeKey]).fileSize,size<64*1024,
+              let data=try? Data(contentsOf:path),let row=try? JSONSerialization.jsonObject(with:data) as? JSON else{return}
+        updateAutomation(row)
+    }
+    func updateAutomation(_ row:JSON){
+        guard automating,row["sessionId"] as? String==automationSession,
+              let phase=row["phase"] as? String else{return}
+        automationPhase=phase
+        automationBatch=row["batch"] as? String ?? automationBatch
+        let complete=row["complete"] as? Int ?? 0
+        let target=row["target"] as? Int ?? autoTarget
+        let title=row["title"] as? String ?? ""
+        let progress="已完成 \(complete)/\(target) 条"
+        let changed=complete>automationComplete
+        automationComplete=complete
+        guard !stopping else{return}
+        switch phase {
+        case "waiting":
+            let next=row["nextPollAt"] as? Double ?? 0
+            let minutes=Int(min(60,max(0,ceil((next-Date().timeIntervalSince1970)/60))))
+            let wait=minutes>0 ? "\(minutes) 分钟后巡检监控新题":"即将巡检监控新题"
+            runningTitle="自动化待命 · "+wait+" · "+progress
+        case "polling":runningTitle="自动化生产中 · 正在巡检监控源 · "+progress
+        case "done":runningTitle=row["summary"] as? String ?? progress
+        default:runningTitle="自动化生产中 · "+progress+(title.isEmpty ? "":" · "+title)
+        }
+        if changed {refresh(quiet:true)}
+        // A short poll can start and finish between two four-second samples,
+        // even when both snapshots show "waiting".
+        if let polls=row["polls"] as? Int,polls>lastSeenPolls {
+            lastSeenPolls=polls
+            mergeMonitor()
+            monitor.refresh()
+        }
     }
     func sample(){
         guard !busy,!sampleVoice.isEmpty else{checkReady();return}
         let topic:JSON=sampleChinese ? ["title":"光为什么在水面转弯？","summary":"一束光从水里斜射出来，进入空气。光线偏离了垂直于水面的法线。这种现象叫折射。"] : ["title":"How does light bend?","summary":"A ray of light bends as it leaves water and enters air. This is called refraction."]
-        produce([topic],["engine":"local","world":"apple_white_lab","tts":"local","voice":sampleVoice,"rate":215,"aspect":recipes.draft.aspect ?? "16:9"],1,repeatOnce:true)
+        produce([topic],["channelId":recipes.channelId,"engine":"local","world":"apple_white_lab","tts":"local","voice":sampleVoice,"rate":215,"aspect":recipes.draft.aspect ?? "16:9"],1,repeatOnce:true)
     }
     func produce(_ inputs:[JSON], _ recipe:JSON, _ count:Int,repeatOnce:Bool=false){
         busy=true;status="正在制作";runningTitle="正在准备配音和画面"
@@ -406,9 +625,19 @@ final class ChannelModel:ObservableObject {
         if let issue=recipes.validation{message=issue;return}
         if index==i && !visualChange.clean.isEmpty{q["visual"]=visualChange.clean}
         let kind=track ?? shots[i]["track"] as? String ?? "card"
-        do{q["recipe"]=try Direct.prepared(recipes.recipe,includeWriting:false,includeMotion:kind=="code",avatar:kind=="avatar")}
+        let changed=index==i && lineChange.clean != chapter.clean
+        var recipe=recipes.recipe
+        if changed {
+            guard canEditLine else{message="原片缺少配音记录，请保留原声。";return}
+            guard !lineChange.clean.isEmpty else{message="请填写本镜台词。";return}
+            q["line"]=lineChange.clean
+            recipe["tts"]=shots[i]["originalTTS"]
+            recipe["voice"]=shots[i]["originalVoice"]
+            recipe["rate"]=shots[i]["originalRate"]
+        }
+        do{q["recipe"]=try Direct.prepared(recipe,includeWriting:false,includeMotion:kind=="code",voice:changed,avatar:kind=="avatar")}
         catch{message=error.localizedDescription;return}
-        if index != i{visualChange=""}
+        if index != i{visualChange="";editedLine=nil}
         stopReview()
         self.index=i
         player?.pause()
@@ -416,7 +645,7 @@ final class ChannelModel:ObservableObject {
         Portal.submit(q){r in
             self.busy=false;self.runningTitle=""
             guard let row=r["value"] as? JSON else{self.message=r["error"] as? String ?? "本次没有修改原片";return}
-            self.status="第 \(i+1) 镜已更新，保留其余镜头与原声"
+            self.status=changed ? "第 \(i+1) 镜台词与配音已更新，保留其他镜头":"第 \(i+1) 镜已更新，保留其余镜头与原声"
             self.select(Film(row),shot:i)
             self.refresh(prefer:film.id)
         }

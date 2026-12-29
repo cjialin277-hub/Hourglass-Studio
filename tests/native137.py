@@ -5,7 +5,7 @@ app=Path(sys.argv[1]).resolve()
 content=app/'Contents'
 resources=content/'Resources'
 helpers=content/'Helpers'
-check=Path(__file__).resolve().parents[2]/'recheck138/render'
+check=Path(__file__).resolve().parents[2]/'recheck140/render'
 check.mkdir(parents=True,exist_ok=True)
 work=check/sys.argv[2]
 assert work.parent==check and not work.exists()

@@ -14,7 +14,8 @@ HELPERS = ROOT.parent / 'Helpers' if ROOT.name == 'Resources' else ROOT.parent /
 WORLDS = ('apple_white_lab', 'editorial_paper', 'cinema_set', 'dark_cinema')
 
 
-def render(out: Path, shot: dict, frames: int, world: str = 'apple_white_lab', aspect: str = '16:9') -> None:
+def render(out: Path, shot: dict, frames: int, world: str = 'apple_white_lab',
+           aspect: str = '16:9', customTheme=None) -> None:
     """Stream full-size JPEGs to the same H.264 profile as the other tracks."""
     if type(frames) is not int or not 1 <= frames <= 36_000:
         raise ValueError('无效帧数')
@@ -26,6 +27,17 @@ def render(out: Path, shot: dict, frames: int, world: str = 'apple_white_lab', a
     job = dict(width=width, height=height, frames=frames, seed=seed, skin={'drift':[18,10]},
                title=title, lineText=line, board=int(shot.get('board',0))%3, visual=str(shot.get('visual') or '')[:1024],
                worldTheme=world if world in WORLDS else WORLDS[0], source=shot.get('code') or '')
+    if customTheme is not None:
+        if not isinstance(customTheme, dict):
+            raise ValueError('无效的复刻画风')
+        if customTheme.get('baseWorld') in WORLDS:
+            job['worldTheme'] = customTheme['baseWorld']
+        # Reference paths, prompt text and measurement metadata never enter the scene.
+        fields = {'palette': ('base', 'surfaceDark', 'ink', 'accent', 'aux', 'warn', 'mint'),
+                  'typography': ('serifTitle', 'titleScale'), 'motion': ('drift', 'pulse')}
+        job['customTheme'] = {group: {k:values[k] for k in keys if k in values}
+                              for group,keys in fields.items()
+                              if isinstance((values := customTheme.get(group)),dict)}
     if not isinstance(job['source'], str) or len(job['source'].encode()) > 262144:
         raise ValueError('无效单镜代码')
     ffmpeg = HELPERS/'ffmpeg'
@@ -37,7 +49,7 @@ def render(out: Path, shot: dict, frames: int, world: str = 'apple_white_lab', a
         root = Path(tmp)
         movie = root/'render.mp4'
         spec = root/'shot.json'
-        spec.write_text(json.dumps(job, ensure_ascii=False), encoding='utf-8')
+        spec.write_text(json.dumps(job, ensure_ascii=False, allow_nan=False), encoding='utf-8')
         cmd = [ffmpeg,'-hide_banner','-loglevel','error','-nostdin','-threads','2',
                '-f','mjpeg','-framerate','60','-i','pipe:0','-an','-vf','setsar=1',
                '-c:v','libx264','-threads','2','-preset','veryfast','-crf','17',
